@@ -22,6 +22,8 @@ class L0Action:
 
 _PAUSE_KEYWORDS = (
     "停一下",
+    "先停",
+    "停吧",
     "暂停播放",
     "暂停音乐",
     "暂停",
@@ -31,6 +33,8 @@ _PAUSE_KEYWORDS = (
     "安静",
     "停止播放",
 )
+
+_EXACT_PAUSE_WORDS = frozenset({"停", "好了", "打住", "算了"})
 
 _RESUME_KEYWORDS = (
     "继续播放",
@@ -48,6 +52,10 @@ _VOLUME_UP_KEYWORDS = (
     "音量调大",
     "音量加",
     "加大音量",
+    "提高音量",
+    "声音提高",
+    "提高一点音量",
+    "声音太小",
 )
 
 _VOLUME_DOWN_KEYWORDS = (
@@ -59,11 +67,48 @@ _VOLUME_DOWN_KEYWORDS = (
     "音量调小",
     "音量减",
     "减小音量",
+    "降低音量",
+    "声音降低",
+    "声音太大",
 )
 
 _VOLUME_SET_RE = re.compile(
-    r"(?:音量|声音)(?:调到|设为|调成|设置成|调至)?(?:百分之)?(\d{1,3})"
+    r"(?:音量|声音)(?:调到|设为|调成|设置成|调至)?(?:百分之)?(\d{1,3}|[零〇一二两三四五六七八九十百]{1,4})"
 )
+
+_CN_DIGITS = {
+    "零": 0,
+    "〇": 0,
+    "一": 1,
+    "二": 2,
+    "两": 2,
+    "三": 3,
+    "四": 4,
+    "五": 5,
+    "六": 6,
+    "七": 7,
+    "八": 8,
+    "九": 9,
+}
+
+
+def _parse_volume_number(raw: str) -> Optional[int]:
+    if raw.isdigit():
+        return int(raw)
+    if raw in ("一百", "百"):
+        return 100
+    if raw == "十":
+        return 10
+    if "十" in raw:
+        parts = raw.split("十", 1)
+        tens = 1 if parts[0] == "" else _CN_DIGITS.get(parts[0])
+        ones = 0 if parts[1] == "" else _CN_DIGITS.get(parts[1])
+        if tens is None or ones is None:
+            return None
+        return tens * 10 + ones
+    if len(raw) == 1 and raw in _CN_DIGITS:
+        return _CN_DIGITS[raw]
+    return None
 
 _MUTE_KEYWORDS = (
     "静音",
@@ -95,8 +140,10 @@ def match_l0_command(text: str) -> Optional[L0Action]:
 
     m = _VOLUME_SET_RE.search(norm)
     if m:
-        vol = max(0, min(100, int(m.group(1))))
-        return L0Action(kind="volume_set", value=vol, reply=f"音量已调到{vol}")
+        parsed = _parse_volume_number(m.group(1))
+        if parsed is not None:
+            vol = max(0, min(100, parsed))
+            return L0Action(kind="volume_set", value=vol, reply=f"音量已调到{vol}")
 
     if any(kw == norm or norm.endswith(kw) for kw in _MUTE_KEYWORDS):
         return L0Action(kind="mute", value=0, reply=None)
@@ -110,7 +157,7 @@ def match_l0_command(text: str) -> Optional[L0Action]:
     if any(kw in norm for kw in _RESUME_KEYWORDS):
         return L0Action(kind="resume", reply=None)
 
-    if any(kw == norm or kw in norm for kw in _PAUSE_KEYWORDS):
+    if norm in _EXACT_PAUSE_WORDS or any(kw == norm or kw in norm for kw in _PAUSE_KEYWORDS):
         return L0Action(kind="pause", reply=None)
 
     return None

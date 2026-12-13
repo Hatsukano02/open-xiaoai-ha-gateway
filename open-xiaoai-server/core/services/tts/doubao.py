@@ -15,6 +15,24 @@ class DoubaoTTS:
 
     # 官方音色列表 - 来自 https://www.volcengine.com/docs/6561/1257544
 
+    # 豆包语音合成模型3.0 音色 (seed-tts-3.0 / doubao-seed-tts-3.0)
+    # 支持音频情感标签（Inline Tag）、指令遵循、100+ 语种与低首包模式
+    VOICES_3_0 = {
+        "multi_female_tuanzi_v3_uranus_bigtts": "团子 3.0",
+        "multi_male_taocheng_v3_uranus_bigtts": "小天 3.0",
+        "multi_male_m191_v3_uranus_bigtts": "云舟 3.0",
+        "multi_female_zhixingnv_v3_uranus_bigtts": "知性女声 3.0",
+        "multi_female_xinlingjitang_v3_uranus_bigtts": "心灵鸡汤 3.0",
+        "multi_female_wenrouxiaoya_v3_uranus_bigtts": "温柔小雅 3.0",
+        "multi_male_youyoujunzi_v3_uranus_bigtts": "悠悠君子 3.0",
+        "multi_female_wenroushunv_v3_uranus_bigtts": "温柔淑女 3.0",
+        "multi_male_yangguangqingnian_v3_uranus_bigtts": "阳光青年 3.0",
+        "multi_female_kefunvsheng_v3_uranus_bigtts": "暖阳女声 3.0",
+        "multi_female_huoliyingxiao_nv_v3_uranus_bigtts": "活力小满 3.0",
+        "multi_female_yingyujiaoxue_v3_uranus_bigtts": "Tina老师 3.0",
+        "multi_male_jamie_v3_uranus_bigtts": "Jamie 3.0",
+    }
+
     # 豆包语音合成模型2.0 音色 (seed-tts-2.0)
     # 支持情感变化、指令遵循、ASMR等能力
     VOICES_2_0 = {
@@ -454,7 +472,7 @@ class DoubaoTTS:
     }
 
     # 合并所有音色
-    VOICES = {**VOICES_1_0, **VOICES_2_0}
+    VOICES = {**VOICES_1_0, **VOICES_2_0, **VOICES_3_0}
     config_manager = ConfigManager.instance()
 
     def __init__(
@@ -490,6 +508,8 @@ class DoubaoTTS:
     @classmethod
     def _detect_resource_id(cls, speaker: str) -> str:
         """根据音色自动检测 resource_id"""
+        if speaker in cls.VOICES_3_0 or "_v3_" in speaker:
+            return "seed-tts-3.0"
         if speaker in cls.VOICES_2_0:
             return "seed-tts-2.0"
         # uranus_bigtts 系列音色均为 2.0（覆盖音色表尚未收录的新音色）
@@ -580,4 +600,6 @@ class DoubaoTTS:
             return cls.VOICES_1_0.copy()
         elif version == "2.0":
             return cls.VOICES_2_0.copy()
+        elif version == "3.0":
+            return cls.VOICES_3_0.copy()
         return cls.VOICES.copy()

@@ -29,6 +29,18 @@ class L0RouterTest(unittest.TestCase):
         self.assertIsNotNone(vol)
         self.assertEqual(vol.kind, "volume_set")
         self.assertEqual(vol.value, 45)
+        for phrase, expected in (
+            ("声音调到五十", 50),
+            ("把音量调到三十五", 35),
+            ("音量调到十", 10),
+            ("声音调到十五", 15),
+            ("音量调到一百", 100),
+            ("声音调到零", 0),
+        ):
+            cn_vol = match_l0_command(phrase)
+            self.assertIsNotNone(cn_vol, phrase)
+            self.assertEqual(cn_vol.kind, "volume_set", phrase)
+            self.assertEqual(cn_vol.value, expected, phrase)
         self.assertEqual(match_l0_command("静音").kind, "mute")
 
     def test_does_not_hijack_smart_home_commands_or_questions(self):
@@ -231,6 +243,108 @@ class OCGAndRoutingIntegrationTest(unittest.TestCase):
                 self.assertEqual(reply, "你好，我在呢")
                 self.assertTrue(cont)
                 mock_chat.assert_awaited_once()
+
+        asyncio.run(_run())
+
+    def test_persona_file_time_injection_and_tool_calling_loop(self):
+        """Verify hot-reloaded persona file, Beijing time injection, and tool-call execution."""
+        import tempfile
+        from pathlib import Path
+        from core.services.llm.tools import _match_preset_coords, _parse_exa_sse_text
+
+        self.assertEqual(_match_preset_coords("广州生物岛")[0], "广州国际生物岛")
+        self.assertIn(
+            "官洲站",
+            _parse_exa_sse_text(
+                'event: message\ndata: {"result":{"content":[{"type":"text","text":"官洲站位于生物岛"}]}}\n'
+            ),
+        )
+        self.assertEqual(match_l0_command("停").kind, "pause")
+        self.assertEqual(match_l0_command("好了").kind, "pause")
+
+        async def _run():
+            seen_payloads: list[dict] = []
+
+            async def handle_chat(request: web.Request) -> web.Response:
+                body = await request.json()
+                seen_payloads.append(body)
+                if len(seen_payloads) == 1:
+                    return web.json_response(
+                        {
+                            "choices": [
+                                {
+                                    "message": {
+                                        "role": "assistant",
+                                        "content": None,
+                                        "tool_calls": [
+                                            {
+                                                "id": "call_weather_1",
+                                                "type": "function",
+                                                "function": {
+                                                    "name": "get_weather",
+                                                    "arguments": '{"location":"广州生物岛"}',
+                                                },
+                                            }
+                                        ],
+                                    }
+                                }
+                            ]
+                        }
+                    )
+                return web.json_response(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "role": "assistant",
+                                    "content": "生物岛现在二十度多云，不用带伞。",
+                                }
+                            }
+                        ]
+                    }
+                )
+
+            app = web.Application()
+            app.router.add_post("/ocg/v1/chat/completions", handle_chat)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+
+            with tempfile.TemporaryDirectory() as tmpdir:
+                persona = Path(tmpdir) / "persona.md"
+                persona.write_text("你叫小团子，温柔自然。", encoding="utf-8")
+                try:
+                    os.environ["OCG_BASE_URL"] = f"http://127.0.0.1:{port}/ocg/v1"
+                    os.environ["OCG_API_KEY"] = "sk-test"
+                    os.environ["OCG_SYSTEM_PROMPT_FILE"] = str(persona)
+                    os.environ["OCG_TOOLS_ENABLED"] = "1"
+                    OCGClient.reset_session()
+
+                    with mock.patch(
+                        "core.services.llm.tools.execute_tool_call",
+                        new=mock.AsyncMock(return_value='{"location":"广州国际生物岛","temp_c":20}'),
+                    ) as mock_exec:
+                        reply = await OCGClient.chat("生物岛今天冷吗", session_key="test-tools")
+                        self.assertEqual(reply, "生物岛现在二十度多云，不用带伞。")
+                        mock_exec.assert_awaited_once()
+
+                    self.assertEqual(len(seen_payloads), 2)
+                    sys_msg = seen_payloads[0]["messages"][0]["content"]
+                    self.assertIn("你叫小团子", sys_msg)
+                    self.assertIn("当前北京时间：", sys_msg)
+                    self.assertIn('visible_to_user="false"', sys_msg)
+                    self.assertIn("tools", seen_payloads[0])
+                    # Second turn includes system-delimited role=tool message
+                    tool_msg = seen_payloads[1]["messages"][-1]
+                    self.assertEqual(tool_msg["role"], "tool")
+                    self.assertIn('<tool_result source="system"', tool_msg["content"])
+                finally:
+                    os.environ.pop("OCG_SYSTEM_PROMPT_FILE", None)
+                    os.environ.pop("OCG_TOOLS_ENABLED", None)
+                    await OCGClient.close()
+                    await runner.cleanup()
 
         asyncio.run(_run())
 

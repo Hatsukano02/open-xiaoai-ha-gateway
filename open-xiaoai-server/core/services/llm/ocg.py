@@ -16,12 +16,17 @@ Implements OpenCode Go third-party client best practices:
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timedelta, timezone
 import os
 import re
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Optional
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
 
 import aiohttp
 
@@ -33,8 +38,8 @@ DEFAULT_OCG_MODEL = "deepseek-v4.1-flash"
 DEFAULT_OCG_USER_AGENT = "ha-xiaoai-gateway/1.0"
 DEFAULT_OCG_SYSTEM_PROMPT = (
     "你是运行在家庭智能音箱上的中文语音助手。"
-    "请用简洁自然的口语直接回答，不要输出 Markdown、列表符号或代码块，"
-    "单次回复尽量控制在 100 字以内。"
+    "请用一两句简洁自然的口语直接回答，不要输出 Markdown、列表符号或代码块，"
+    "单次回复尽量控制在 50 字以内，除非用户明确要求详细展开。"
 )
 
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
@@ -42,6 +47,37 @@ _INLINE_CODE_RE = re.compile(r"`([^`]+)`")
 _MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
 _MD_DECOR_RE = re.compile(r"[*~#>]+|(?<!\w)_+|_+(?!\w)")
 _MULTI_SPACE_RE = re.compile(r"[ \t\r\n]+")
+
+
+_WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+
+def _format_local_time_context() -> str:
+    """Return a clearly delimited system-only environment block (not user speech)."""
+    tz_name = os.environ.get("TZ", "Asia/Shanghai").strip() or "Asia/Shanghai"
+    try:
+        tz = ZoneInfo(tz_name) if ZoneInfo is not None else timezone(timedelta(hours=8))
+    except Exception:
+        tz = timezone(timedelta(hours=8))
+    now = datetime.now(tz)
+    weekday = _WEEKDAYS_ZH[now.weekday()]
+    return (
+        '<environment_context source="system" visible_to_user="false">\n'
+        f"当前北京时间：{now.year}年{now.month}月{now.day}日 {weekday} {now.hour:02d}:{now.minute:02d}\n"
+        "说明：以上仅为系统静默时钟，不是用户说的话；除非用户问及时间/日期或话题直接相关，否则不要主动提起时间。\n"
+        "</environment_context>"
+    )
+
+
+def _load_prompt_file(path: str) -> str:
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception as exc:
+        logger.warning(f"[OCG] Failed to read prompt file {path}: {exc}")
+        return ""
 
 
 def sanitize_for_speech(text: str, max_chars: int = 300) -> str:
@@ -95,10 +131,23 @@ class OCGClient:
             os.environ.get("OCG_USER_AGENT", "").strip()
             or str(raw.get("user_agent") or DEFAULT_OCG_USER_AGENT).strip()
         )
+        prompt_file = (
+            os.environ.get("OCG_SYSTEM_PROMPT_FILE", "").strip()
+            or str(raw.get("system_prompt_file") or "").strip()
+        )
+        file_prompt = _load_prompt_file(prompt_file)
         system_prompt = (
-            os.environ.get("OCG_SYSTEM_PROMPT", "").strip()
+            file_prompt
+            or os.environ.get("OCG_SYSTEM_PROMPT", "").strip()
             or str(raw.get("system_prompt") or DEFAULT_OCG_SYSTEM_PROMPT).strip()
         )
+        tools_env = os.environ.get("OCG_TOOLS_ENABLED", "").strip().lower()
+        if tools_env in ("0", "false", "no", "off"):
+            tools_enabled = False
+        elif tools_env in ("1", "true", "yes", "on"):
+            tools_enabled = True
+        else:
+            tools_enabled = bool(raw.get("tools_enabled", True))
         try:
             timeout = float(
                 os.environ.get("OCG_TIMEOUT")
@@ -126,6 +175,7 @@ class OCGClient:
             "relay_token": relay_token,
             "user_agent": user_agent,
             "system_prompt": system_prompt,
+            "tools_enabled": tools_enabled,
             "timeout": max(3.0, timeout),
             "idle_seconds": idle_seconds,
             "max_history_turns": max(1, max_history_turns),
@@ -204,11 +254,11 @@ class OCGClient:
             return None
 
         state = cls._get_or_create_state(session_key, cfg["idle_seconds"])
-        system_content = cfg["system_prompt"]
+        system_content = f"{cfg['system_prompt']}\n\n{_format_local_time_context()}"
         if extra_system_context:
             system_content = f"{system_content}\n{extra_system_context}"
 
-        messages: list[dict[str, str]] = [
+        messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_content},
             *state.messages,
             {"role": "user", "content": text},
@@ -216,28 +266,86 @@ class OCGClient:
 
         url = f"{cfg['base_url']}/chat/completions"
         headers = cls._build_headers(cfg, state.session_id)
-        payload = {
-            "model": cfg["model"],
-            "messages": messages,
-            "stream": False,
-        }
+        tools_enabled = bool(cfg.get("tools_enabled", True))
+        if tools_enabled:
+            from core.services.llm.tools import LIVE_TOOLS_SCHEMA, execute_tool_call
+        else:
+            LIVE_TOOLS_SCHEMA = None
+            execute_tool_call = None
 
         started = time.monotonic()
+        raw_reply = ""
         try:
             http = await cls._get_http_session()
             timeout = aiohttp.ClientTimeout(total=cfg["timeout"])
-            async with http.post(
-                url, json=payload, headers=headers, timeout=timeout
-            ) as resp:
-                if resp.status != 200:
-                    body = (await resp.text())[:300]
-                    logger.error(
-                        f"[OCG] HTTP {resp.status} from {url} "
-                        f"(model={cfg['model']}): {body}"
+            for tool_round in range(4):
+                payload: dict[str, Any] = {
+                    "model": cfg["model"],
+                    "messages": messages,
+                    "stream": False,
+                }
+                if tools_enabled and LIVE_TOOLS_SCHEMA and tool_round < 3:
+                    payload["tools"] = LIVE_TOOLS_SCHEMA
+                    payload["tool_choice"] = "auto"
+
+                async with http.post(
+                    url, json=payload, headers=headers, timeout=timeout
+                ) as resp:
+                    if resp.status != 200:
+                        body = (await resp.text())[:300]
+                        logger.error(
+                            f"[OCG] HTTP {resp.status} from {url} "
+                            f"(model={cfg['model']}): {body}"
+                        )
+                        cls.last_error_kind = "request_failed"
+                        return None
+                    data = await resp.json()
+
+                choices = data.get("choices") or []
+                msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+                tool_calls = msg.get("tool_calls") or []
+
+                if tool_calls and execute_tool_call is not None and tool_round < 3:
+                    messages.append(
+                        {
+                            "role": "assistant",
+                            "content": msg.get("content") or "",
+                            "tool_calls": tool_calls,
+                        }
                     )
-                    cls.last_error_kind = "request_failed"
-                    return None
-                data = await resp.json()
+
+                    async def _run_one_call(tc: dict[str, Any]) -> dict[str, Any]:
+                        fn = tc.get("function") or {}
+                        t_name = str(fn.get("name") or "")
+                        t_args = str(fn.get("arguments") or "{}")
+                        result_str = await execute_tool_call(http, t_name, t_args)
+                        wrapped = (
+                            f'<tool_result source="system" tool="{t_name}" visible_to_user="false">\n'
+                            f"{result_str}\n"
+                            "</tool_result>"
+                        )
+                        return {
+                            "role": "tool",
+                            "tool_call_id": str(tc.get("id") or f"call_{tool_round}"),
+                            "content": wrapped,
+                        }
+
+                    tool_results = await asyncio.gather(
+                        *(_run_one_call(tc) for tc in tool_calls)
+                    )
+                    messages.extend(tool_results)
+                    continue
+
+                content = msg.get("content")
+                if isinstance(content, str):
+                    raw_reply = content
+                elif isinstance(content, list):
+                    raw_reply = "".join(
+                        part.get("text", "")
+                        for part in content
+                        if isinstance(part, dict)
+                    )
+                break
         except asyncio.TimeoutError:
             logger.error(
                 f"[OCG] Request timed out after {cfg['timeout']}s "
@@ -253,19 +361,6 @@ class OCGClient:
             return None
 
         elapsed_ms = int((time.monotonic() - started) * 1000)
-        choices = data.get("choices") or []
-        raw_reply = ""
-        if choices and isinstance(choices[0], dict):
-            msg = choices[0].get("message") or {}
-            content = msg.get("content")
-            if isinstance(content, str):
-                raw_reply = content
-            elif isinstance(content, list):
-                raw_reply = "".join(
-                    part.get("text", "")
-                    for part in content
-                    if isinstance(part, dict)
-                )
 
         reply = sanitize_for_speech(raw_reply, max_chars=cfg["max_reply_chars"])
         if not reply:

@@ -1,11 +1,19 @@
 import os
 
-# 唤醒词 -> HA conversation agent / 会话键的路由表。
-# 留空时默认走 L0 -> L1 (HA 本地意图) -> L2 (OpenCode Go / HA Agent)。
-AGENT_ROUTES = {
-    "海绵宝宝": "conversation.hai_mian_bao_bao",
-    "你好小薇": "conversation.ni_hao_xiao_wei",
-}
+def _parse_wakeup_keywords() -> list[str]:
+    raw = os.environ.get("WAKEUP_KEYWORDS", "").strip()
+    if not raw:
+        return ["海绵宝宝", "你好小薇"]
+    items = [item.strip() for item in raw.replace("，", ",").split(",") if item.strip()]
+    return items or ["海绵宝宝", "你好小薇"]
+
+
+WAKEUP_KEYWORDS = _parse_wakeup_keywords()
+WAKEUP_REPLY = os.environ.get("WAKEUP_REPLY", "").strip()
+WAKEUP_EXIT_REPLY = os.environ.get("WAKEUP_EXIT_REPLY", "好嘞，有事叫我").strip()
+
+# 单角色默认留空（如需多唤醒词分流不同 HA Agent，可按需填入）
+AGENT_ROUTES = {}
 
 
 async def before_wakeup(speaker, text, source, app):
@@ -16,10 +24,13 @@ async def before_wakeup(speaker, text, source, app):
         for keyword, agent_id in AGENT_ROUTES.items():
             if keyword in text:
                 app.set_ha_agent_id(agent_id)
-                await HAManager.play_response_with_tts(f"{keyword}来了")
+                reply = WAKEUP_REPLY or f"{keyword}来了"
+                await HAManager.play_response_with_tts(reply)
                 return "ha"
 
-        await HAManager.play_response_with_tts("来了")
+        reply = WAKEUP_REPLY or "我在"
+        if reply.lower() not in ("off", "none"):
+            await HAManager.play_response_with_tts(reply)
         return "ha"
 
     if source == "xiaoai":
@@ -35,20 +46,18 @@ async def before_wakeup(speaker, text, source, app):
     return None
 
 
-async def after_wakeup(speaker, source=None, session_key=None):
-    """退出唤醒状态时的提示语。"""
-    if source == "ha":
-        from core.ha import HAManager
+async def after_wakeup(speaker, source=None, session_key=None, reason="timeout"):
+    """退出唤醒状态时的提示语：超时静默结束，仅主动道别时回应。"""
+    if source == "ha" and reason == "exit":
+        if WAKEUP_EXIT_REPLY and WAKEUP_EXIT_REPLY.lower() not in ("off", "none"):
+            from core.ha import HAManager
 
-        await HAManager.play_response_with_tts("再见")
+            await HAManager.play_response_with_tts(WAKEUP_EXIT_REPLY)
 
 
 APP_CONFIG = {
     "wakeup": {
-        "keywords": [
-            "海绵宝宝",
-            "你好小薇",
-        ],
+        "keywords": WAKEUP_KEYWORDS,
         "timeout": 12,
         "before_wakeup": before_wakeup,
         "after_wakeup": after_wakeup,
@@ -64,6 +73,26 @@ APP_CONFIG = {
     "l0": {
         "enabled": True,
     },
+    # 硬件 AEC 实时打断：
+    #   - mode="kws"（推荐默认）：播报期间仅监听唤醒词（如「你好辰辰」），零自打断且随时可打断
+    #   - mode="vad"：播报期间任意持续人声即可打断（要求高声学隔离）
+    "barge_in": {
+        "enabled": os.environ.get("BARGE_IN_ENABLED", "1").strip().lower()
+        in ("1", "true", "yes", "on"),
+        "mode": os.environ.get("BARGE_IN_MODE", "kws").strip().lower() or "kws",
+        "vad_threshold": float(os.environ.get("BARGE_IN_THRESHOLD", "0.55") or "0.55"),
+        "min_rms": float(os.environ.get("BARGE_IN_MIN_RMS", "650") or "650"),
+        "min_speech_ms": int(os.environ.get("BARGE_IN_MIN_MS", "320") or "320"),
+        "grace_ms": int(os.environ.get("BARGE_IN_GRACE_MS", "300") or "300"),
+    },
+    # 一句话直达（唤醒词后紧跟提问时不播应答语、直接捕获回答）
+    "oneshot": {
+        "enabled": os.environ.get("ONESHOT_ENABLED", "1").strip().lower()
+        in ("1", "true", "yes", "on"),
+        "probe_ms": int(os.environ.get("ONESHOT_PROBE_MS", "380") or "380"),
+        "min_speech_ms": 160,
+        "vad_threshold": 0.28,
+    },
     "kws": {
         "keywords_score": 0.8,
         "keywords_threshold": 0.08,
@@ -73,7 +102,7 @@ APP_CONFIG = {
     "vad": {
         "threshold": 0.20,
         "min_speech_duration": 250,
-        "min_silence_duration": 500,
+        "min_silence_duration": 380,
     },
     "audio_input": {
         # OH2P 硬件参考音 SpeexDSP AEC 配置（也可由环境变量 AUDIO_INPUT_AEC_MODE 覆盖）
@@ -81,7 +110,7 @@ APP_CONFIG = {
             "enabled": os.environ.get("AUDIO_INPUT_AEC_MODE", "mono").strip().lower()
             in ("oh2p_2ch", "2ch", "aec_2ch", "oh2p_raw_4ch", "raw_4ch", "4ch"),
             "mode": os.environ.get("AUDIO_INPUT_AEC_MODE", "mono"),
-            "filter_length": 3200,
+            "filter_length": 640,
             "max_gain": 16.0,
         },
         "gain": 5.0,
@@ -144,20 +173,19 @@ APP_CONFIG = {
         "input_mode": "local_asr",
         "exit_keywords": ["退出", "停止", "再见", "没事了", "不打扰了", "退下吧", "先这样吧", "拜拜", "没叫你"],
         "response_timeout": 60,
-        "listen_settle_seconds": 0.3,
-        "tts_speaker": os.environ.get("DOUBAO_TTS_VOICE", "zh_female_shuangkuaisisi_moon_bigtts"),
-        "session_tts_speakers": {
-            "conversation.hai_mian_bao_bao": "zh_male_liangsangmengzai_uranus_bigtts",
-            "conversation.ni_hao_xiao_wei": "zh_female_vv_uranus_bigtts",
-        },
+        "listen_settle_seconds": 0.2,
+        "tts_speaker": os.environ.get("DOUBAO_TTS_VOICE", "multi_female_tuanzi_v3_uranus_bigtts"),
+        "session_tts_speakers": {},
         "conversation_idle_seconds": 600,
         "rule_prompt": "注意：将结果处理成纯文字版，不要返回任何 markdown 格式，也不要包含任何代码块，并将字数控制在100字以内",
     },
-    # TTS（豆包主力国内直连 + 高频短句本地 PCM LRU 缓存）
+    # TTS（豆包主力国内直连 + 高频短句本地 PCM LRU 缓存，默认豆包 TTS 3.0 团子）
     "tts": {
         "doubao": {
             "api_key": os.environ.get("DOUBAO_TTS_API_KEY", "YOUR_DOUBAO_API_KEY"),
-            "default_speaker": os.environ.get("DOUBAO_TTS_VOICE", "zh_female_shuangkuaisisi_moon_bigtts"),
+            "default_speaker": os.environ.get("DOUBAO_TTS_VOICE", "multi_female_tuanzi_v3_uranus_bigtts"),
+            "speed": float(os.environ.get("DOUBAO_TTS_SPEED", "1.0") or "1.0"),
+            "instructions": os.environ.get("DOUBAO_TTS_INSTRUCTIONS", ""),
             "audio_format": "pcm",
             "stream": True,
         },

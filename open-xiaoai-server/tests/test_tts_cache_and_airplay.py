@@ -115,5 +115,40 @@ class AirPlayDuckingTest(unittest.TestCase):
                 self.assertEqual(fake_xiaoai.call_remote.await_count, 2)
 
 
+class DoubaoTTS3RoutingTest(unittest.TestCase):
+    def test_detects_tts3_resource_id_for_tuanzi_and_v3_voices(self):
+        from core.services.tts.doubao import DoubaoTTS
+
+        self.assertEqual(
+            DoubaoTTS._detect_resource_id("multi_female_tuanzi_v3_uranus_bigtts"),
+            "seed-tts-3.0",
+        )
+        self.assertEqual(
+            DoubaoTTS._detect_resource_id("multi_male_custom_v3_uranus_bigtts"),
+            "seed-tts-3.0",
+        )
+        self.assertEqual(
+            DoubaoTTS._detect_resource_id("zh_female_vv_uranus_bigtts"),
+            "seed-tts-2.0",
+        )
+        self.assertIn(
+            "multi_female_tuanzi_v3_uranus_bigtts",
+            DoubaoTTS.list_voices_by_version("3.0"),
+        )
+
+
+class ConversationLatencyOptimizationTest(unittest.TestCase):
+    def test_trim_pcm_trailing_silence(self):
+        import struct
+        from core.ha_conversation import _trim_pcm_trailing_silence
+
+        # 500ms active tone + 1000ms trailing silence at 24kHz
+        active = struct.pack("<" + "h" * 12000, *([2000] * 12000))
+        silence = struct.pack("<" + "h" * 24000, *([0] * 24000))
+        trimmed = _trim_pcm_trailing_silence(active + silence, sample_rate=24000, tail_ms=80)
+        # Expect 500ms + 80ms = 580ms = 13920 samples = 27840 bytes
+        self.assertEqual(len(trimmed), (12000 + 1920) * 2)
+
+
 if __name__ == "__main__":
     unittest.main()

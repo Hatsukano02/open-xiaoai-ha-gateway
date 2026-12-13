@@ -26,8 +26,11 @@ from core.utils.logger import logger
 
 RATE = 16000
 FRAME = 160  # 10ms @ 16kHz
-DEFAULT_FILTER_LENGTH = 3200  # 200ms echo tail
+DEFAULT_FILTER_LENGTH = 640  # 40ms tail: measured +1.3ms lag on OH2P 1.62.41 (14.17 dB ERLE vs 4.31 dB at 3200)
 SPEEX_ECHO_SET_SAMPLING_RATE = 24
+SPEEX_PREPROCESS_SET_ECHO_SUPPRESS = 20
+SPEEX_PREPROCESS_SET_ECHO_SUPPRESS_ACTIVE = 22
+SPEEX_PREPROCESS_SET_ECHO_STATE = 24
 
 
 def _load_speexdsp_library() -> C.CDLL:
@@ -85,7 +88,16 @@ class SpeexEchoCanceller:
             C.c_void_p,
         ]
         lib.speex_echo_cancellation.restype = None
+        lib.speex_preprocess_state_init.argtypes = [C.c_int, C.c_int]
+        lib.speex_preprocess_state_init.restype = C.c_void_p
+        lib.speex_preprocess_state_destroy.argtypes = [C.c_void_p]
+        lib.speex_preprocess_state_destroy.restype = None
+        lib.speex_preprocess_ctl.argtypes = [C.c_void_p, C.c_int, C.c_void_p]
+        lib.speex_preprocess_ctl.restype = C.c_int
+        lib.speex_preprocess_run.argtypes = [C.c_void_p, C.c_void_p]
+        lib.speex_preprocess_run.restype = C.c_int
 
+        self._preprocess = None
         self._state = lib.speex_echo_state_init(
             self.frame_size, self.filter_length
         )
@@ -102,10 +114,33 @@ class SpeexEchoCanceller:
             self.close()
             raise RuntimeError("speex_echo_ctl(SET_SAMPLING_RATE) failed")
 
+        # Attach SpeexDSP native residual echo suppressor to kill non-linear
+        # speaker echo during TTS/AirPlay playback while keeping double-talk
+        # speech audible for real-time barge-in.
+        self._preprocess = lib.speex_preprocess_state_init(
+            self.frame_size, self.sample_rate
+        )
+        if self._preprocess:
+            lib.speex_preprocess_ctl(
+                self._preprocess, SPEEX_PREPROCESS_SET_ECHO_STATE, self._state
+            )
+            echo_sup = C.c_int(-60)
+            echo_sup_active = C.c_int(-40)
+            lib.speex_preprocess_ctl(
+                self._preprocess,
+                SPEEX_PREPROCESS_SET_ECHO_SUPPRESS,
+                C.byref(echo_sup),
+            )
+            lib.speex_preprocess_ctl(
+                self._preprocess,
+                SPEEX_PREPROCESS_SET_ECHO_SUPPRESS_ACTIVE,
+                C.byref(echo_sup_active),
+            )
+
     def process_frame(
         self, mic: np.ndarray, reference: np.ndarray
     ) -> np.ndarray:
-        """Cancel echo from a single ``frame_size`` int16 frame."""
+        """Cancel echo (linear AEC + residual echo suppression) on one frame."""
         mic_c = np.ascontiguousarray(mic, dtype=np.int16)
         ref_c = np.ascontiguousarray(reference, dtype=np.int16)
         if mic_c.shape != (self.frame_size,) or ref_c.shape != (
@@ -125,6 +160,8 @@ class SpeexEchoCanceller:
             ref_c.ctypes.data,
             output.ctypes.data,
         )
+        if self._preprocess:
+            self._lib.speex_preprocess_run(self._preprocess, output.ctypes.data)
         return output
 
     def reset(self) -> None:
@@ -132,7 +169,10 @@ class SpeexEchoCanceller:
             self._lib.speex_echo_state_reset(self._state)
 
     def close(self) -> None:
-        if self._state:
+        if getattr(self, "_preprocess", None):
+            self._lib.speex_preprocess_state_destroy(self._preprocess)
+            self._preprocess = None
+        if getattr(self, "_state", None):
             self._lib.speex_echo_state_destroy(self._state)
             self._state = None
 
@@ -319,14 +359,25 @@ class AudioInputAECProcessor:
                 ]
             ).astype(np.float32)
 
+            # Prevent AGC from boosting tiny residual speaker echo back up by
+            # +24 dB during active TTS / AirPlay playback. On OH2P 1.62.41,
+            # ch3>>16 quiet floor is ~0.7 RMS while active playback is ~200-1000+.
+            ref_rms = float(np.sqrt(np.mean(reference.astype(np.float32) ** 2)))
+            playback_active = ref_rms >= 40.0
+            effective_max_gain = (
+                min(self.max_gain, 1.5) if playback_active else self.max_gain
+            )
+
             peak = max(float(np.max(np.abs(cleaned))), 1.0)
-            target = min(self.max_gain, self.target_peak / peak)
+            target = min(effective_max_gain, self.target_peak / peak)
             recovery = 1.0 - math.exp(-len(mic) / float(self.sample_rate))
             self.gain = (
                 target
                 if target < self.gain
                 else self.gain + (target - self.gain) * recovery
             )
+            if playback_active and self.gain > effective_max_gain:
+                self.gain = effective_max_gain
             self.frames_processed += len(mic) // self.frame_size
 
             out = np.clip(

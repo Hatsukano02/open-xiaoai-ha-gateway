@@ -756,6 +756,27 @@ class HAManager:
             )
             resolved_format = tts.resolve_audio_format(text)
             use_stream = tts_config.get("stream", False)
+            try:
+                speed = float(
+                    os.environ.get("DOUBAO_TTS_SPEED")
+                    or tts_config.get("speed", 1.0)
+                )
+            except (TypeError, ValueError):
+                speed = 1.0
+            raw_instructions = (
+                os.environ.get("DOUBAO_TTS_INSTRUCTIONS", "").strip()
+                or tts_config.get("instructions")
+            )
+            if isinstance(raw_instructions, str) and raw_instructions:
+                context_texts = [
+                    part.strip()
+                    for part in raw_instructions.replace("；", ";").replace("，", ",").split(";")
+                    if part.strip()
+                ]
+            elif isinstance(raw_instructions, list):
+                context_texts = [str(x).strip() for x in raw_instructions if str(x).strip()]
+            else:
+                context_texts = None
 
             import open_xiaoai_server
 
@@ -765,8 +786,10 @@ class HAManager:
                     api_key=api_key,
                     resource_id=tts.resource_id,
                     speaker=speaker_id,
+                    speed=speed,
                     format=resolved_format,
                     sample_rate=sample_rate,
+                    context_texts=context_texts,
                     playback_token=playback_token,
                     cache_path=cache_path,
                 )
@@ -776,8 +799,10 @@ class HAManager:
                     api_key=api_key,
                     resource_id=tts.resource_id,
                     speaker=speaker_id,
+                    speed=speed,
                     format=resolved_format,
                     sample_rate=sample_rate,
+                    context_texts=context_texts,
                     playback_token=playback_token,
                     cache_path=cache_path,
                 )

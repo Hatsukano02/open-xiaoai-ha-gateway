@@ -48,6 +48,100 @@ def get_args():
     return locals()
 
 
+def _load_token_ranks(tokens_path: str) -> dict[str, int]:
+    """Load token -> rank (id) mapping from Sherpa tokens.txt."""
+    ranks: dict[str, int] = {}
+    try:
+        for line in Path(tokens_path).read_text(encoding="utf8").splitlines():
+            parts = line.strip().split()
+            if len(parts) == 2 and parts[1].isdigit():
+                ranks[parts[0]] = int(parts[1])
+    except Exception:
+        pass
+    return ranks
+
+
+def expand_homophone_keywords(
+    keywords: list[str],
+    tokens_path: str,
+    rare_rank_threshold: int = 1200,
+    max_variants_per_keyword: int = 4,
+) -> list[tuple[str, str, float]]:
+    """Expand rare CJK characters in wake words to high-frequency exact homophones.
+
+    Character-level KWS models (e.g. WenetSpeech) assign much lower acoustic probability
+    to rare characters like 辰 (#2916) than common homophones like 陈 (#866) / 晨 (#1355).
+    Mapping top homophones back to `@<original_keyword>` boosts recall without changing
+    the displayed wake word.
+    """
+    ranks = _load_token_ranks(tokens_path)
+    try:
+        from pypinyin import Style, pinyin
+    except Exception:
+        return [(kw, kw, 1.0) for kw in keywords]
+
+    # Build reverse index: exact-tone pinyin (e.g. 'chen2') -> sorted common CJK tokens
+    py_to_chars: dict[str, list[tuple[int, str]]] = {}
+    for tok, rank in ranks.items():
+        if len(tok) == 1 and "\u4e00" <= tok <= "\u9fff":
+            pys = pinyin(tok, style=Style.TONE3, heteronym=False)
+            if pys and pys[0]:
+                py_to_chars.setdefault(pys[0][0], []).append((rank, tok))
+    for lst in py_to_chars.values():
+        lst.sort(key=lambda item: item[0])
+
+    results: list[tuple[str, str, float]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+
+    for kw in keywords:
+        kw = kw.strip()
+        if not kw:
+            continue
+        rare_chars: dict[str, list[str]] = {}
+        for ch in kw:
+            if "\u4e00" <= ch <= "\u9fff" and ranks.get(ch, 99999) > rare_rank_threshold:
+                if ch in rare_chars:
+                    continue
+                pys = pinyin(ch, style=Style.TONE3, heteronym=False)
+                if not pys or not pys[0]:
+                    continue
+                exact_py = pys[0][0]
+                cands = [
+                    c for _r, c in py_to_chars.get(exact_py, [])
+                    if c != ch
+                ][:3]
+                # Also include flat/retroflex or en/eng top-1 common homophone if available
+                if exact_py.endswith(("en1", "en2", "en3", "en4")):
+                    eng_py = exact_py[:-3] + "eng" + exact_py[-1]
+                    eng_cands = [c for _r, c in py_to_chars.get(eng_py, []) if c != ch][:1]
+                    for ec in eng_cands:
+                        if ec not in cands:
+                            cands.append(ec)
+                if cands:
+                    rare_chars[ch] = cands
+
+        boost = 1.5 if rare_chars else 1.0
+        if (kw, kw) not in seen_pairs:
+            seen_pairs.add((kw, kw))
+            results.append((kw, kw, boost))
+
+        if rare_chars:
+            added = 0
+            # Replace each rare character uniformly across the wake word (handles 辰辰 -> 陈陈 / 晨晨)
+            for rare_ch, replacements in rare_chars.items():
+                for rep in replacements:
+                    if added >= max_variants_per_keyword:
+                        break
+                    variant = kw.replace(rare_ch, rep)
+                    if (variant, kw) not in seen_pairs:
+                        seen_pairs.add((variant, kw))
+                        v_boost = 1.2 if added >= 3 else 1.5
+                        results.append((variant, kw, v_boost))
+                        added += 1
+
+    return results
+
+
 def main():
     should_run, reason = should_generate_keywords()
     if not should_run:
@@ -70,19 +164,24 @@ def main():
     from sherpa_onnx import text2token
 
     args = get_args()
-    encoded_texts = text2token(
+    expanded = expand_homophone_keywords(
         args["texts"],
+        tokens_path=args["tokens"],
+    )
+    encoded_texts = text2token(
+        [variant for variant, _tag, _boost in expanded],
         tokens=args["tokens"],
         tokens_type=args["tokens_type"],
         bpe_model=args["bpe_model"],
     )
     with open(args["output"], "w", encoding="utf8") as f:
-        for _, txt in enumerate(encoded_texts):
+        for txt, (_variant, tag, boost) in zip(encoded_texts, expanded):
             line = "".join(txt)
+            boost_part = f" :{boost:.1f}" if boost > 1.0 else ""
             if re.match(r"^[▁A-Z\s]+$", line):
-                f.write(" ".join(txt) + "\n")
+                f.write(" ".join(txt) + boost_part + "\n")
             else:
-                f.write(" ".join(txt) + f" @{line}" + "\n")
+                f.write(" ".join(txt) + boost_part + f" @{tag}" + "\n")
     logger.debug(f"Keyword file generated: {args['output']}", module="KWS")
     return 0
 

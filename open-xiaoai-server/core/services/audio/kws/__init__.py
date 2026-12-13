@@ -141,6 +141,7 @@ class _KWS:
                 result = SherpaOnnx.kws(frames)
                 if result:
                     logger.wakeup(result, module="KWS")
+                    self.paused = True
                     self.on_message(result)
                     # 唤醒后重置状态
                     self.vad_active = False
@@ -157,6 +158,7 @@ class _KWS:
                         result = SherpaOnnx.kws(frames)
                         if result:
                             logger.wakeup(result, module="KWS")
+                            self.paused = True
                             self.on_message(result)
                             self.vad_active = False
                             self.vad_silence_frames = 0

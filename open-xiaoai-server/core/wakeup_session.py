@@ -5,6 +5,8 @@ Assistant continuous conversation controller.
 """
 
 import asyncio
+import re
+import time
 
 from core.ref import (
     get_app,
@@ -23,6 +25,10 @@ class WakeupSessionManager:
         self.config = ConfigManager.instance()
         self._ha_controller = None
         self._ha_task: asyncio.Task | None = None
+
+    def is_ha_active(self) -> bool:
+        """Return True while a custom-wakeword (HA / OCG) conversation is active."""
+        return bool(self._ha_controller and self._ha_controller.is_active())
 
     def _get_loop(self):
         app = get_app()
@@ -108,6 +114,121 @@ class WakeupSessionManager:
             )
         return False
 
+    async def _probe_oneshot_utterance(self, wake_keyword: str) -> str | None:
+        """Capture an immediate follow-up utterance right after KWS wakeup (One-Shot).
+
+        If the user keeps speaking right after the wake word (e.g. "你好团子，明天广州下雨吗"),
+        captures until silence and returns the cleaned utterance so we skip the wakeup greeting
+        and answer in one breath. Returns None if the user pauses after the wake word.
+        """
+        oneshot_cfg = self.config.get_app_config("oneshot", {}) or {}
+        if not bool(oneshot_cfg.get("enabled", True)):
+            return None
+
+        probe_ms = int(oneshot_cfg.get("probe_ms", 380))
+        min_speech_ms = int(oneshot_cfg.get("min_speech_ms", 160))
+        silence_ms = int(
+            self.config.get_app_config("vad.min_silence_duration", 380) or 380
+        )
+        vad_threshold = float(oneshot_cfg.get("vad_threshold", 0.28))
+        max_capture_s = float(oneshot_cfg.get("max_capture_seconds", 12.0))
+
+        def _capture_sync() -> bytes | None:
+            from core.services.audio.stream import MyAudio
+            from core.services.audio.vad.silero import Silero
+            from core.services.protocols.typing import AudioConfig
+
+            audio = MyAudio.create()
+            stream = audio.open(
+                format=AudioConfig.FORMAT,
+                channels=1,
+                rate=16000,
+                input=True,
+                frames_per_buffer=512,
+                start=True,
+            )
+            try:
+                Silero.model.reset_states()
+                frame_ms = 32
+                probe_frames = max(4, probe_ms // frame_ms)
+                min_speech_frames = max(3, min_speech_ms // frame_ms)
+                end_silence_frames = max(6, silence_ms // frame_ms)
+                max_frames = int(max_capture_s * 1000 // frame_ms)
+
+                pre_frames: list[bytes] = []
+                speech_frames = 0
+                speech_started = False
+                silence_frames = 0
+                captured: list[bytes] = []
+                total_frames = 0
+                deadline = time.monotonic() + (probe_ms / 1000.0) + 0.35
+
+                while total_frames < max_frames:
+                    if not speech_started and time.monotonic() > deadline:
+                        return None
+                    frame = stream.read(512)
+                    if len(frame) != 1024:
+                        time.sleep(0.008)
+                        continue
+                    total_frames += 1
+                    prob = Silero.vad(frame, 16000) or 0.0
+                    is_speech = prob >= vad_threshold
+
+                    if not speech_started:
+                        pre_frames.append(frame)
+                        if len(pre_frames) > 12:
+                            pre_frames.pop(0)
+                        if is_speech:
+                            speech_frames += 1
+                            if speech_frames >= min_speech_frames:
+                                speech_started = True
+                                captured.extend(pre_frames)
+                                silence_frames = 0
+                        else:
+                            speech_frames = 0
+                            if total_frames >= probe_frames:
+                                return None
+                    else:
+                        captured.append(frame)
+                        if is_speech:
+                            silence_frames = 0
+                        else:
+                            silence_frames += 1
+                            if silence_frames >= end_silence_frames:
+                                break
+                return b"".join(captured) if speech_started and captured else None
+            finally:
+                stream.close()
+                audio.terminate()
+
+        pcm = await asyncio.to_thread(_capture_sync)
+        if not pcm:
+            return None
+
+        from core.services.audio.asr import ASRService
+
+        raw_text = await asyncio.to_thread(ASRService.asr, pcm, 16000)
+        if not raw_text:
+            return None
+        cleaned = raw_text.strip()
+        # Strip leading wake word / partial tail if duplicated in capture
+        keywords = list(self.config.get_app_config("wakeup.keywords", []) or [])
+        if wake_keyword and wake_keyword not in keywords:
+            keywords.insert(0, wake_keyword)
+        for kw in keywords:
+            if kw and cleaned.startswith(kw):
+                cleaned = cleaned[len(kw):].lstrip("，,。！？!?.、 ")
+        # Also strip stray trailing single character of wake word (e.g. "子，...")
+        if wake_keyword and len(wake_keyword) >= 2 and cleaned.startswith(wake_keyword[-1]):
+            maybe = cleaned[1:].lstrip("，,。！？!?.、 ")
+            if len(maybe) >= 2:
+                cleaned = maybe
+        stripped = re.sub(r"[，,。！？!?.、\s]+", "", cleaned)
+        if len(stripped) < 2:
+            return None
+        logger.info(f"[Wakeup] ⚡ 一句话直达: {cleaned}", module="Wakeup")
+        return cleaned
+
     async def wakeup(self, text, source):
         before_wakeup = self.config.get_app_config("wakeup.before_wakeup")
         kws = get_kws()
@@ -121,30 +242,73 @@ class WakeupSessionManager:
         # 这里。若此时把路由切回默认 agent，后面几轮就会用错的 agent，并且
         # 按新的会话键找不到原来的 conversation_id —— 表现就是"多轮对话
         # 说到一半就丢上下文"。
-        ha_conversation_active = bool(
-            self._ha_controller and self._ha_controller.is_active()
-        )
+        ha_conversation_active = self.is_ha_active()
+        if ha_conversation_active and source == "kws":
+            # Mid-TTS KWS barge-in: user shouted the wake word ("你好辰辰") while
+            # the assistant was speaking. Immediately interrupt current TTS playback
+            # and keep the conversation alive (with optional one-shot capture).
+            logger.info(f"[Wakeup] ✋ 播报中被唤醒词打断: {text}", module="Wakeup")
+            if kws:
+                kws.pause()
+            if self._ha_controller:
+                await self._ha_controller.interrupt_tts()
+            oneshot_text = None
+            try:
+                oneshot_text = await self._probe_oneshot_utterance(text)
+            except Exception as exc:
+                logger.debug(f"[Wakeup] Barge-in one-shot probe error: {exc}")
+            if oneshot_text and self._ha_controller:
+                self._ha_controller.enqueue_initial_text(oneshot_text)
+            elif self._ha_controller:
+                # User just said "你好辰辰" to stop speaking and wait for next sentence
+                reply = self.config.get_app_config("wakeup.barge_in_reply", "") or ""
+                if reply:
+                    await HAManager.play_response_with_tts(reply)
+            return
+
         if not ha_conversation_active:
             HAManager.reset_session()
 
         if kws:
             kws.pause()
-        should_wakeup = await before_wakeup(
-            get_speaker(),
-            text,
-            source,
-            get_app(),
-        )
-        if kws:
+
+        # Quietly abort any lingering native XiaoAI listening session so it cannot
+        # hijack the user's command or reply with Xiaomi's native voice.
+        if source == "kws":
+            speaker = get_speaker()
+            if speaker:
+                try:
+                    asyncio.create_task(speaker.abort_xiaoai())
+                except Exception:
+                    pass
+
+        oneshot_text = None
+        if source == "kws" and not ha_conversation_active:
+            try:
+                oneshot_text = await self._probe_oneshot_utterance(text)
+            except Exception as exc:
+                logger.debug(f"[Wakeup] One-shot probe error: {exc}")
+
+        if oneshot_text:
+            should_wakeup = "ha"
+        else:
+            should_wakeup = await before_wakeup(
+                get_speaker(),
+                text,
+                source,
+                get_app(),
+            )
+
+        if kws and should_wakeup != "ha":
             kws.resume()
         logger.info(f"[Wakeup] before_wakeup returned: {should_wakeup}")
         if should_wakeup is not None:
             await self.reset_all_sessions()
 
         if should_wakeup == "ha":
-            await self._start_ha_conversation()
+            await self._start_ha_conversation(initial_text=oneshot_text)
 
-    async def _start_ha_conversation(self):
+    async def _start_ha_conversation(self, initial_text: str | None = None):
         """Start an HA / OCG continuous conversation session.
 
         Runs independently: VAD -> ASR -> L0/L1/L2 -> TTS.
@@ -176,7 +340,9 @@ class WakeupSessionManager:
                 logger.debug(f"[Wakeup] airplay_duck error: {exc}")
 
         try:
-            self._ha_controller = HAAssistConversationController()
+            self._ha_controller = HAAssistConversationController(
+                initial_text=initial_text
+            )
             self._ha_task = asyncio.create_task(self._ha_controller.start())
             await self._ha_task
         except asyncio.CancelledError:

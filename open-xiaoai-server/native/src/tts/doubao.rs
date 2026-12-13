@@ -7,23 +7,38 @@ use tokio::sync::oneshot;
 use tokio_stream::StreamExt;
 
 const DEFAULT_URL: &str = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
+const TTS3_URL_PREFIX: &str = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Doubao TTS client
+/// Doubao TTS client (supports TTS 3.0, TTS 2.0, and TTS 1.0)
 pub struct DoubaoStreamClient {
     api_key: String,
     resource_id: String,
     speaker: String,
     api_url: String,
+    is_v3: bool,
 }
 
 impl DoubaoStreamClient {
+    fn detect_is_v3(resource_id: &str, speaker: &str) -> bool {
+        resource_id == "seed-tts-3.0"
+            || resource_id == "doubao-seed-tts-3.0"
+            || speaker.contains("_v3_")
+    }
+
     pub fn new(api_key: String, resource_id: String, speaker: String) -> Self {
+        let is_v3 = Self::detect_is_v3(&resource_id, &speaker);
+        let api_url = if is_v3 {
+            format!("{}/{}/streaming", TTS3_URL_PREFIX, speaker)
+        } else {
+            DEFAULT_URL.to_string()
+        };
         Self {
             api_key,
             resource_id,
             speaker,
-            api_url: DEFAULT_URL.to_string(),
+            api_url,
+            is_v3,
         }
     }
 
@@ -41,6 +56,48 @@ impl DoubaoStreamClient {
         context_texts: Option<Vec<String>>,
         emotion: Option<String>,
     ) -> Value {
+        if self.is_v3 {
+            let mut output_format = json!({
+                "format": format,
+                "sample_rate": sample_rate,
+            });
+            if format != "pcm" {
+                output_format["bit_rate"] = json!(64000);
+            }
+
+            let mut voice_settings = json!({
+                "speed": speed,
+                "volume": 1.0,
+                "pitch": 0,
+                "fidelity_boost": false,
+            });
+
+            let mut instructions: Vec<String> = context_texts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if let Some(ref emo) = emotion {
+                let trimmed = emo.trim();
+                if !trimmed.is_empty() {
+                    instructions.push(trimmed.to_string());
+                }
+            }
+            if !instructions.is_empty() {
+                voice_settings["instructions"] = json!(instructions);
+            }
+
+            return json!({
+                "text": text,
+                "model_id": "doubao-seed-tts-3.0",
+                "output_format": output_format,
+                "voice_settings": voice_settings,
+                "enable_inline_tag": true,
+                "text_normalization": true,
+            });
+        }
+
         let additions = json!({
             "explicit_language": "zh",
             "disable_markdown_filter": true,
@@ -82,11 +139,51 @@ impl DoubaoStreamClient {
         })
     }
 
-    /// Parse one JSON line from the API response.
+    /// Parse one JSON line from the API response (supports both TTS 3.0 and TTS 1.0/2.0).
     /// Returns Some(audio_bytes) for data, None for final marker.
-    fn parse_line(line: &str) -> Result<Option<Vec<u8>>, String> {
+    fn parse_line(&self, line: &str) -> Result<Option<Vec<u8>>, String> {
         let data: Value =
             serde_json::from_str(line).map_err(|e| format!("JSON parse error: {}", e))?;
+
+        if self.is_v3 || data.get("event").is_some() {
+            let event = data.get("event").and_then(|v| v.as_str()).unwrap_or("");
+            match event {
+                "audio" => {
+                    if let Some(b64_data) = data
+                        .get("audio")
+                        .or_else(|| data.get("data"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if !b64_data.is_empty() {
+                            let audio_bytes = base64::Engine::decode(
+                                &base64::engine::general_purpose::STANDARD,
+                                b64_data,
+                            )
+                            .map_err(|e| format!("Base64 decode error: {}", e))?;
+                            return Ok(Some(audio_bytes));
+                        }
+                    }
+                    return Ok(Some(Vec::new()));
+                }
+                "final" => return Ok(None),
+                "ready" | "alignment" => return Ok(Some(Vec::new())),
+                "error" => {
+                    let msg = data
+                        .get("error")
+                        .and_then(|e| e.get("message"))
+                        .and_then(|v| v.as_str())
+                        .or_else(|| data.get("message").and_then(|v| v.as_str()))
+                        .unwrap_or("unknown tts3 error");
+                    return Err(format!("TTS 3.0 error: {}", msg));
+                }
+                _ => {
+                    if data.get("is_final").and_then(|v| v.as_bool()) == Some(true) {
+                        return Ok(None);
+                    }
+                    return Ok(Some(Vec::new()));
+                }
+            }
+        }
 
         let code = data.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
 
@@ -168,8 +265,10 @@ impl DoubaoStreamClient {
         for (name, value) in self.auth_headers() {
             request = request.header(name, value);
         }
+        if !self.is_v3 {
+            request = request.header("X-Api-Resource-Id", &self.resource_id);
+        }
         let response = request
-            .header("X-Api-Resource-Id", &self.resource_id)
             .header("Content-Type", "application/json")
             .header("Connection", "keep-alive")
             .json(&payload)
@@ -201,7 +300,7 @@ impl DoubaoStreamClient {
             if line.is_empty() {
                 continue;
             }
-            let parsed_line = match Self::parse_line(&line) {
+            let parsed_line = match self.parse_line(&line) {
                 Ok(parsed_line) => parsed_line,
                 Err(err) => {
                     if let Some(tx_ready) = ready_tx.take() {
@@ -271,8 +370,10 @@ impl DoubaoStreamClient {
         for (name, value) in self.auth_headers() {
             request = request.header(name, value);
         }
+        if !self.is_v3 {
+            request = request.header("X-Api-Resource-Id", &self.resource_id);
+        }
         let response = request
-            .header("X-Api-Resource-Id", &self.resource_id)
             .header("Content-Type", "application/json")
             .header("Connection", "keep-alive")
             .json(&payload)
@@ -301,7 +402,7 @@ impl DoubaoStreamClient {
             if line.is_empty() {
                 continue;
             }
-            match Self::parse_line(&line)? {
+            match self.parse_line(&line)? {
                 Some(bytes) if !bytes.is_empty() => {
                     all_data.extend_from_slice(&bytes);
                 }

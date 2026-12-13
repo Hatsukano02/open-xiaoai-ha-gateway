@@ -232,8 +232,14 @@ class XiaoAI:
                         return
                     
                     # 只有明确的 is_vad_begin=False 且没有文本时才触发唤醒
-                    # 避免重复触发
+                    # 注意：若自定义唤醒词（如「你好辰辰」）正在连续对话中，原厂小爱
+                    # 后台连续对话/免唤醒会上报残留空事件，严禁因此踢掉当前会话。
                     if not text and is_vad_begin is False:
+                        if EventManager.is_ha_active():
+                            logger.debug(
+                                "[XiaoAI] 忽略原厂小爱后台空事件（自定义对话进行中）"
+                            )
+                            return
                         logger.wakeup("小爱同学", module="XiaoAI")
                         cls.conversation.reset_retries()
                         EventManager.on_interrupt()

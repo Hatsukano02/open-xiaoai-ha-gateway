@@ -14,45 +14,93 @@ Key design decisions:
 """
 
 import asyncio
+from collections import deque
+import inspect
 import os
+import struct
+import threading
+import time
+import wave
 
+import numpy as np
 import open_xiaoai_server
 
 from core.ref import get_speaker, get_vad
 from core.utils.config import ConfigManager
 from core.ha import HAManager
 
-_NOTIFY_SOUND_PATH = os.path.join(
+_SOUNDS_DIR = os.path.join(
     os.path.dirname(os.path.abspath(__file__)),
-    "assets", "sounds", "tts_notify.mp3",
+    "assets", "sounds",
 )
 
-_SEND_SOUND_PATH = os.path.join(
-    os.path.dirname(os.path.abspath(__file__)),
-    "assets", "sounds", "send_notify.mp3",
-)
+
+def _resolve_sound_path(env_key: str, stem: str) -> str | None:
+    override = os.environ.get(env_key, "").strip()
+    if override:
+        if override.lower() in ("none", "off", "0", "false"):
+            return None
+        return override if os.path.isfile(override) else None
+    for ext in (".wav", ".mp3", ".pcm"):
+        candidate = os.path.join(_SOUNDS_DIR, f"{stem}{ext}")
+        if os.path.isfile(candidate):
+            return candidate
+    return None
+
+
+def _load_sound_pcm(path: str | None) -> bytes | None:
+    """Load a notification sound (.wav / .mp3 / .pcm) as 24kHz mono int16 PCM."""
+    if not path or not os.path.isfile(path):
+        return None
+    ext = os.path.splitext(path)[1].lower()
+    try:
+        if ext == ".pcm":
+            with open(path, "rb") as f:
+                return _trim_pcm_trailing_silence(f.read())
+        if ext == ".wav":
+            with wave.open(path, "rb") as wf:
+                if wf.getnchannels() == 1 and wf.getsampwidth() == 2 and wf.getframerate() == 24000:
+                    return wf.readframes(wf.getnframes())
+            with open(path, "rb") as f:
+                pcm = open_xiaoai_server.decode_audio(f.read(), format="wav", sample_rate=24000)
+            return _trim_pcm_trailing_silence(pcm)
+        with open(path, "rb") as f:
+            pcm = open_xiaoai_server.decode_audio(f.read(), format=ext.lstrip(".") or "mp3", sample_rate=24000)
+        return _trim_pcm_trailing_silence(pcm)
+    except Exception:
+        return None
+
+def _trim_pcm_trailing_silence(
+    pcm: bytes | None,
+    sample_rate: int = 24000,
+    threshold: int = 300,
+    tail_ms: int = 80,
+) -> bytes | None:
+    """Trim dead trailing silence from decoded int16 mono PCM sound effects."""
+    if not pcm or len(pcm) < 4:
+        return pcm
+    sample_count = len(pcm) // 2
+    samples = struct.unpack(f"<{sample_count}h", pcm[: sample_count * 2])
+    last_active = -1
+    for idx in range(sample_count - 1, -1, -1):
+        if abs(samples[idx]) > threshold:
+            last_active = idx
+            break
+    if last_active < 0:
+        return pcm
+    tail_samples = int(sample_rate * tail_ms / 1000)
+    end_sample = min(sample_count, last_active + 1 + tail_samples)
+    return pcm[: end_sample * 2]
+
 
 def _load_notify_sound() -> bytes | None:
-    """Decode tts_notify.mp3 to PCM at startup."""
-    if not os.path.isfile(_NOTIFY_SOUND_PATH):
-        return None
-    try:
-        with open(_NOTIFY_SOUND_PATH, "rb") as f:
-            mp3_data = f.read()
-        return open_xiaoai_server.decode_audio(mp3_data, format="mp3", sample_rate=24000)
-    except Exception:
-        return None
+    """Load listening-ready notification sound as 24kHz mono int16 PCM."""
+    return _load_sound_pcm(_resolve_sound_path("NOTIFY_SOUND_PATH", "tts_notify"))
+
 
 def _load_send_sound() -> bytes | None:
-    """Decode send_notify.mp3 to PCM at startup."""
-    if not os.path.isfile(_SEND_SOUND_PATH):
-        return None
-    try:
-        with open(_SEND_SOUND_PATH, "rb") as f:
-            mp3_data = f.read()
-        return open_xiaoai_server.decode_audio(mp3_data, format="mp3", sample_rate=24000)
-    except Exception:
-        return None
+    """Load send confirmation sound as 24kHz mono int16 PCM."""
+    return _load_sound_pcm(_resolve_sound_path("SEND_SOUND_PATH", "send_notify"))
 
 _NOTIFY_PCM = _load_notify_sound()
 _SEND_PCM = _load_send_sound()
@@ -71,7 +119,7 @@ class HAAssistConversationController:
     WAKEUP_SOURCE = "ha"
     MANAGER = HAManager
 
-    def __init__(self):
+    def __init__(self, initial_text: str | None = None):
         self.config = ConfigManager.instance()
         if self.MANAGER is None:
             raise RuntimeError("MANAGER must be set by subclass")
@@ -85,6 +133,38 @@ class HAAssistConversationController:
         self._loop: asyncio.AbstractEventLoop | None = None
         # Playback token for the current TTS session
         self._playback_token: int | None = None
+        # Optional One-Shot utterance captured right after wake word
+        self._pending_initial_text: str | None = initial_text
+        # Optional interrupting speech prefix captured during TTS barge-in
+        self._pending_speech_prefix: bytes | None = None
+        # Event signalled when mid-TTS KWS barge-in interrupts current playback
+        self._kws_barge_in_event: asyncio.Event | None = None
+
+    def enqueue_initial_text(self, text: str) -> None:
+        """Queue a one-shot utterance captured immediately after KWS barge-in."""
+        if text:
+            self._pending_initial_text = text
+
+    async def interrupt_tts(self) -> None:
+        """Immediately halt ongoing TTS playback (called on mid-TTS KWS barge-in)."""
+        if self._playback_token is not None:
+            open_xiaoai_server.stop_tts_playback(self._playback_token)
+        try:
+            await open_xiaoai_server.stop_playing()
+        except Exception:
+            pass
+        if self._kws_barge_in_event is not None:
+            self._kws_barge_in_event.set()
+
+    def _barge_in_mode(self) -> str:
+        raw = str(self.config.get_app_config("barge_in.mode", "kws") or "kws").strip().lower()
+        return raw if raw in ("kws", "vad") else "kws"
+
+    def _barge_in_enabled(self) -> bool:
+        """Enable real-time barge-in only when hardware AEC & barge_in are both on."""
+        aec_enabled = bool(self.config.get_app_config("audio_input.aec.enabled", False))
+        barge_in_on = bool(self.config.get_app_config("barge_in.enabled", True))
+        return aec_enabled and barge_in_on and not self.uses_xiaoai_asr()
 
     # ---- config helpers ----
 
@@ -173,16 +253,18 @@ class HAAssistConversationController:
     async def _conversation_loop(self):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
 
-        # Mute mic → play notify → unmute.
-        # _play_notify() blocks for ~740ms (the beep duration), during which
-        # the mic is off and before_wakeup TTS echo naturally fades.
-        # VAD.resume() resets all state (speech_frames, input_bytes),
-        # so speech detection starts clean when listening begins.
-        await self._stop_recording()
-        logger.debug("Recording stopped", module=self.LOG_MODULE)
-        await self._play_notify()
-        await self._start_recording()
-        logger.debug("Ready to listen", module=self.LOG_MODULE)
+        if self._pending_initial_text:
+            # One-shot wakeup: skip initial beep and go straight to answering.
+            await self._start_recording()
+        elif _NOTIFY_PCM:
+            await self._stop_recording()
+            logger.debug("Recording stopped", module=self.LOG_MODULE)
+            await self._play_notify()
+            await self._start_recording()
+            logger.debug("Ready to listen", module=self.LOG_MODULE)
+        else:
+            await self._start_recording()
+            logger.debug("Ready to listen (silent cue)", module=self.LOG_MODULE)
 
         while self.active:
             if self.uses_xiaoai_asr():
@@ -192,7 +274,7 @@ class HAAssistConversationController:
             if result in ("exit", "timeout"):
                 if self.uses_xiaoai_asr():
                     await self._stop_xiaoai_native_listening()
-                await self._call_after_wakeup()
+                await self._call_after_wakeup(reason=result)
                 break
             elif result == "error":
                 break
@@ -211,30 +293,39 @@ class HAAssistConversationController:
             logger.error("VAD not available", module=self.LOG_MODULE)
             return "error"
 
-        # 1. Start listening for speech (recording is already active)
-        speech_bytes = await self._wait_for_speech(vad)
-        if speech_bytes is None:
-            return "timeout"
+        # 1. Obtain user utterance (One-Shot initial text OR live VAD + ASR)
+        if self._pending_initial_text:
+            text = self._pending_initial_text
+            self._pending_initial_text = None
+            logger.user_speech(text, module=self.LOG_MODULE)
+        else:
+            prefix = self._pending_speech_prefix
+            self._pending_speech_prefix = None
+            speech_bytes = await self._wait_for_speech(vad, initial_prefix=prefix)
+            if speech_bytes is None:
+                return "timeout"
 
-        logger.debug(
-            f"Got speech buffer: {len(speech_bytes)} bytes",
-            module=self.LOG_MODULE,
-        )
+            logger.debug(
+                f"Got speech buffer: {len(speech_bytes)} bytes",
+                module=self.LOG_MODULE,
+            )
 
-        # 2. ASR: convert speech to text
-        from core.services.audio.asr import ASRService
+            # 2. ASR: convert speech to text
+            from core.services.audio.asr import ASRService
 
-        text = ASRService.asr(speech_bytes, sample_rate=16000)
-        if not text:
-            logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
-            return "continue"
-        logger.user_speech(text, module=self.LOG_MODULE)
+            text = ASRService.asr(speech_bytes, sample_rate=16000)
+            if not text:
+                logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
+                return "continue"
+            logger.user_speech(text, module=self.LOG_MODULE)
 
         # 3. Check exit keywords
         for kw in self.exit_keywords:
             if kw in text:
                 logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
                 return "exit"
+
+        barge_in = self._barge_in_enabled()
 
         # 3.5 L0 ultra-fast local speaker/media interception (< 10ms, offline capable)
         if bool(self.config.get_app_config("l0.enabled", True)):
@@ -244,34 +335,41 @@ class HAAssistConversationController:
             if l0_action is not None:
                 l0_reply = await execute_l0_action(l0_action, get_speaker())
                 if l0_reply:
-                    await self._stop_recording()
+                    if not barge_in:
+                        await self._stop_recording()
                     await self._play_tts(l0_reply)
                     await self._play_notify()
-                    await self._start_recording()
+                    if not barge_in:
+                        await self._start_recording()
                 return "continue"
 
-        # 4. Send to L1 (HA local intent) -> L2 (OCG LLM / HA Agent)
-        #    Play the "send" sound first so the user gets immediate feedback
-        #    while the backend is working.
-        await self._play_send_sound()
-        # rule_prompt is appended inside send_with_status().
-        response, continue_conv = await self.backend.send_with_status(text)
+        # 4. Send to L1 (HA local intent) -> L2 (OCG LLM / HA Agent).
+        #    Kick off the backend request immediately while optionally playing
+        #    the short send cue in parallel — never block LLM start!
+        llm_task = asyncio.create_task(self.backend.send_with_status(text))
+        if not barge_in:
+            await self._stop_recording()
+        await self._play_send_sound(wait=False)
+        response, continue_conv = await llm_task
         if response is None:
             await self._handle_empty_response()
+            if not barge_in:
+                await self._start_recording()
             return "continue"
 
-        # 5. Stop recording → TTS → Notify → Start recording → Ready to listen.
-        #    Mic is off during TTS and notify, so no echo is captured by the
-        #    mic. The next listening round (_wait_for_speech) starts with a
-        #    short settle window that absorbs residual echo while still
-        #    capturing the first words of a quick follow-up question.
-        await self._stop_recording()
-        # Stop XiaoAI native listening so the on-device TTS channel is free.
-        # The next round restores listening via _wait_for_xiaoai_asr_text().
-        await self._stop_xiaoai_native_listening()
-        await self._play_tts(str(response))
-        await self._play_notify()
-        await self._start_recording()
+        # 5. TTS (with optional real-time hardware AEC barge-in) → Ready to listen.
+        if (
+            self.uses_xiaoai_asr()
+            or self.backend.get_tts_speaker_for_session_key()
+            == getattr(self.backend, "XIAOAI_TTS_SPEAKER", "xiaoai")
+        ):
+            await self._stop_xiaoai_native_listening()
+
+        interrupted = await self._play_tts(str(response))
+        if not interrupted:
+            await self._play_notify()
+        if not barge_in:
+            await self._start_recording()
         logger.debug("Ready to listen", module=self.LOG_MODULE)
 
         # Keep listening after every reply so the user can ask the next
@@ -337,8 +435,7 @@ class HAAssistConversationController:
                 "（详见上面的 HA 错误日志）",
                 module=self.LOG_MODULE,
             )
-            if speaker:
-                await speaker.play(text="抱歉，连不上语音助手")
+            await self._play_tts("刚刚信号断了一下，你再说一遍呀")
             return
 
         logger.warning(
@@ -346,10 +443,11 @@ class HAAssistConversationController:
             "(指令可能已执行，请确认设备状态后再让用户重说)",
             module=self.LOG_MODULE,
         )
-        if speaker:
-            await speaker.play(text="抱歉，我没收到回复，请再说一遍")
+        await self._play_tts("刚刚没反应过来，你再说一遍呀")
 
-    async def _wait_for_speech(self, vad) -> bytes | None:
+    async def _wait_for_speech(
+        self, vad, initial_prefix: bytes | None = None
+    ) -> bytes | None:
         """Use VAD to detect speech and collect the complete utterance.
 
         The mic is re-opened right after the reply/notify sound, so a short
@@ -428,6 +526,18 @@ class HAAssistConversationController:
         vad._handle_silence_frame = _recording_silence_frame
 
         try:
+            if initial_prefix:
+                # Continuing directly from a barge-in interruption: user is
+                # already speaking, so immediately record until silence.
+                armed = True
+                is_recording = True
+                recording_frames.append(initial_prefix)
+                vad.resume("silence")
+                result = await asyncio.wait_for(
+                    self._vad_future, timeout=self.timeout
+                )
+                return result
+
             if settle > 0:
                 # Phase 1: settle. Run the VAD in "silence" target so any
                 # residual echo is absorbed without firing on_speech.
@@ -607,22 +717,119 @@ class HAAssistConversationController:
 
     # ---- TTS ----
 
-    async def _play_tts(self, text: str):
-        """Play text via TTS (blocks until playback finishes).
+    async def _play_tts(self, text: str) -> bool:
+        """Play text via TTS (with optional real-time hardware AEC barge-in).
 
-        Retries once if the first attempt reports failure. The on-device
-        XiaoAI TTS channel is sometimes not ready right after the native
-        listening session is stopped, so a single retry makes playback
-        much more reliable.
+        Returns:
+            True if playback was interrupted by user speech (barge-in),
+            False if playback finished normally.
         """
         self._playback_token = open_xiaoai_server.begin_playback_session()
-        try:
+        barge_in = self._barge_in_enabled()
+        barge_mode = self._barge_in_mode() if barge_in else "off"
+
+        stop_monitor = threading.Event()
+        barge_in_event = asyncio.Event()
+        barge_in_state: dict[str, object] = {"triggered": False, "prefix": None}
+        monitor_thread: threading.Thread | None = None
+        kws_ref = None
+
+        if barge_in and barge_mode == "kws":
+            from core.ref import get_kws
+
+            self._kws_barge_in_event = barge_in_event
+            kws_ref = get_kws()
+            if kws_ref:
+                if getattr(kws_ref, "stream", None):
+                    kws_ref.stream.clear_input()
+                kws_ref.resume()
+        elif barge_in and barge_mode == "vad":
+            barge_cfg = self.config.get_app_config("barge_in", {}) or {}
+            vad_thr = float(barge_cfg.get("vad_threshold", 0.55))
+            min_rms = float(barge_cfg.get("min_rms", 650.0))
+            min_speech_ms = int(barge_cfg.get("min_speech_ms", 320))
+            grace_ms = int(barge_cfg.get("grace_ms", 300))
+            token_snapshot = self._playback_token
+            loop_ref = self._loop
+
+            def _monitor_barge_in():
+                from core.services.audio.stream import MyAudio
+                from core.services.audio.vad.silero import Silero
+                from core.services.protocols.typing import AudioConfig
+
+                audio = MyAudio.create()
+                stream = audio.open(
+                    format=AudioConfig.FORMAT,
+                    channels=1,
+                    rate=16000,
+                    input=True,
+                    frames_per_buffer=512,
+                    start=True,
+                )
+                try:
+                    Silero.model.reset_states()
+                    pre_buf: deque[bytes] = deque(maxlen=25)
+                    started_at = time.monotonic()
+                    grace_s = grace_ms / 1000.0
+                    needed_frames = max(4, min_speech_ms // 32)
+                    speech_hits = 0
+                    miss_streak = 0
+
+                    while not stop_monitor.is_set():
+                        frame = stream.read(512)
+                        if len(frame) != 1024:
+                            time.sleep(0.01)
+                            continue
+                        pre_buf.append(frame)
+                        if time.monotonic() - started_at < grace_s:
+                            continue
+
+                        arr = np.frombuffer(frame, dtype=np.int16)
+                        rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
+                        if rms < min_rms:
+                            miss_streak += 1
+                            if miss_streak >= 2:
+                                speech_hits = 0
+                            continue
+
+                        prob = Silero.vad(frame, 16000) or 0.0
+                        if prob >= vad_thr:
+                            speech_hits += 1
+                            miss_streak = 0
+                            if speech_hits >= needed_frames:
+                                logger.info(
+                                    f"✋ 检测到插话打断 (vad={prob:.2f}, rms={rms:.0f}, dur={speech_hits * 32}ms)",
+                                    module=self.LOG_MODULE,
+                                )
+                                barge_in_state["triggered"] = True
+                                barge_in_state["prefix"] = b"".join(pre_buf)
+                                if token_snapshot is not None:
+                                    open_xiaoai_server.stop_tts_playback(token_snapshot)
+                                if loop_ref:
+                                    loop_ref.call_soon_threadsafe(barge_in_event.set)
+                                break
+                        else:
+                            miss_streak += 1
+                            if miss_streak >= 2:
+                                speech_hits = 0
+                except Exception as exc:
+                    logger.debug(f"Barge-in monitor error: {exc}", module=self.LOG_MODULE)
+                finally:
+                    stream.close()
+                    audio.terminate()
+
+            monitor_thread = threading.Thread(
+                target=_monitor_barge_in, name="barge-in-monitor", daemon=True
+            )
+            monitor_thread.start()
+
+        async def _run_playback():
             ok = await self.backend.play_response_with_tts(
                 text,
                 tts_speaker=self.backend.get_tts_speaker_for_session_key(),
                 playback_token=self._playback_token,
             )
-            if not ok:
+            if not ok and not barge_in_state["triggered"]:
                 logger.warning(
                     "TTS playback reported failure, retrying once",
                     module=self.LOG_MODULE,
@@ -633,12 +840,51 @@ class HAAssistConversationController:
                     tts_speaker=self.backend.get_tts_speaker_for_session_key(),
                     playback_token=self._playback_token,
                 )
-            if not ok:
+            if not ok and not barge_in_state["triggered"]:
                 logger.error(
                     "TTS playback failed after retry",
                     module=self.LOG_MODULE,
                 )
+
+        tts_task = asyncio.create_task(_run_playback())
+        barge_waiter = asyncio.create_task(barge_in_event.wait()) if barge_in else None
+        try:
+            if barge_waiter is not None:
+                done, _ = await asyncio.wait(
+                    {tts_task, barge_waiter},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if barge_waiter in done and (
+                    barge_in_state["triggered"] or barge_mode == "kws"
+                ):
+                    barge_in_state["triggered"] = True
+                    try:
+                        await open_xiaoai_server.stop_playing()
+                    except Exception:
+                        pass
+                    if not tts_task.done():
+                        tts_task.cancel()
+                        try:
+                            await tts_task
+                        except (asyncio.CancelledError, Exception):
+                            pass
+                    if barge_in_state["prefix"]:
+                        self._pending_speech_prefix = barge_in_state["prefix"]  # type: ignore[assignment]
+                    return True
+                # Playback finished naturally
+                barge_waiter.cancel()
+                try:
+                    await barge_waiter
+                except asyncio.CancelledError:
+                    pass
+                await tts_task
+            else:
+                await tts_task
+            return False
         except Exception as exc:
+            if barge_in_state["triggered"]:
+                self._pending_speech_prefix = barge_in_state["prefix"]  # type: ignore[assignment]
+                return True
             logger.error(
                 f"TTS playback error: {exc}",
                 module=self.LOG_MODULE,
@@ -646,7 +892,24 @@ class HAAssistConversationController:
             speaker = get_speaker()
             if speaker:
                 await speaker.play(text=text)
+            return False
         finally:
+            stop_monitor.set()
+            self._kws_barge_in_event = None
+            if kws_ref is not None:
+                kws_ref.pause()
+                if getattr(kws_ref, "stream", None):
+                    kws_ref.stream.clear_input()
+            if monitor_thread is not None:
+                await asyncio.to_thread(monitor_thread.join, 0.5)
+                try:
+                    from core.services.audio.vad.silero import Silero
+
+                    Silero.model.reset_states()
+                except Exception:
+                    pass
+            if barge_waiter is not None and not barge_waiter.done():
+                barge_waiter.cancel()
             self._playback_token = None
 
     async def _play_notify(self):
@@ -663,37 +926,39 @@ class HAAssistConversationController:
             except Exception as exc:
                 logger.debug(f"Notify sound error: {exc}", module=self.LOG_MODULE)
 
-    async def _play_send_sound(self):
-        """Play the send notification before waiting for backend response."""
+    async def _play_send_sound(self, wait: bool = True):
+        """Play the send notification while waiting for backend response."""
         if not _SEND_PCM:
             return
         speaker = get_speaker()
         if speaker:
             try:
                 await speaker.play(buffer=_SEND_PCM)
-                # 等待播放完成：PCM 为 int16，24000Hz
-                duration = len(_SEND_PCM) / (24000 * 2)
-                await asyncio.sleep(duration)
+                if wait:
+                    # 等待播放完成：PCM 为 int16，24000Hz
+                    duration = len(_SEND_PCM) / (24000 * 2)
+                    await asyncio.sleep(duration)
             except Exception as exc:
                 logger.debug(f"Send sound error: {exc}", module=self.LOG_MODULE)
 
-    async def _call_after_wakeup(self):
-        """Call the user-defined after_wakeup hook.
-
-        The hook is user-supplied config; guard it so a bug in the callback
-        (e.g. an IndexError while parsing session_key) never tears down the
-        conversation exit flow.
-        """
+    async def _call_after_wakeup(self, reason: str = "timeout"):
+        """Call the user-defined after_wakeup hook with exit reason ('timeout' or 'exit')."""
         after_wakeup = self.config.get_app_config("wakeup.after_wakeup")
         if after_wakeup:
             speaker = get_speaker()
             if speaker:
                 try:
-                    await after_wakeup(
-                        speaker,
-                        source=self.WAKEUP_SOURCE,
-                        session_key=self.backend._session_key,
-                    )
+                    params = inspect.signature(after_wakeup).parameters
+                    kwargs = {
+                        "source": self.WAKEUP_SOURCE,
+                        "session_key": self.backend._session_key,
+                    }
+                    if "reason" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD
+                        for p in params.values()
+                    ):
+                        kwargs["reason"] = reason
+                    await after_wakeup(speaker, **kwargs)
                 except Exception as exc:
                     import traceback
                     logger.error(
