@@ -20,11 +20,13 @@ Design principles:
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import json
 import os
 from pathlib import Path
 import re
 import sqlite3
 import threading
+import uuid
 from typing import Any
 
 try:
@@ -115,7 +117,11 @@ class LocalMemoryStore:
         self.dir = Path(raw_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.md_path = self.dir / "memory.md"
+        self.idioculture_path = self.dir / "idioculture.md"
+        self.open_loops_path = self.dir / "open_loops.json"
         self.db_path = self.dir / "state.db"
+        self.max_idioculture_chars = 600
+        self._daily_obs_shown: set[tuple[str, str]] = set()
         if max_hot_chars is not None:
             self.max_hot_chars = max(400, int(max_hot_chars))
         else:
@@ -137,6 +143,13 @@ class LocalMemoryStore:
                     "# 长期记忆（自动维护，也可随时手动编辑）\n",
                     encoding="utf-8",
                 )
+            if not self.idioculture_path.exists():
+                self.idioculture_path.write_text(
+                    "# 相处默契与共同梗（自动维护，也可随时手动编辑）\n",
+                    encoding="utf-8",
+                )
+            if not self.open_loops_path.exists():
+                self.open_loops_path.write_text("[]\n", encoding="utf-8")
             conn = self._connect()
             try:
                 conn.execute("PRAGMA journal_mode=WAL;")
@@ -276,6 +289,277 @@ class LocalMemoryStore:
             self._write_bullets(kept)
             logger.info(f"[Memory] Removed {removed_count} hot fact(s) matching {needle!r}")
             return {"ok": True, "status": "removed", "removed": removed_count}
+
+    # ---- Layer 2 (Alma): Zeigarnik Open Loops (open_loops.json) ----
+
+    def _load_open_loops_unlocked(self) -> list[dict[str, Any]]:
+        if not self.open_loops_path.exists():
+            return []
+        try:
+            raw = json.loads(self.open_loops_path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    def _save_open_loops_unlocked(self, loops: list[dict[str, Any]]) -> None:
+        tmp = self.open_loops_path.with_suffix(".json.tmp")
+        tmp.write_text(
+            json.dumps(loops, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, self.open_loops_path)
+
+    def add_open_loop(
+        self,
+        topic: str,
+        detail: str,
+        *,
+        window_days: int = 7,
+        window_start: str | None = None,
+        now: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Register a time-bounded Zeigarnik open loop (e.g. parcel arriving by Wed)."""
+        clean_topic = (topic or "").strip()[:40]
+        clean_detail = (detail or "").strip().replace("\n", " ")[:120]
+        if not clean_topic or not clean_detail:
+            return {"ok": False, "error": "open_loop topic/detail 为空"}
+        ref = now if now is not None else _now_local()
+        start_s = (window_start or "").strip() or ref.strftime("%Y-%m-%d")
+        try:
+            start_dt = datetime.strptime(start_s, "%Y-%m-%d")
+        except ValueError:
+            start_dt = ref.replace(tzinfo=None)
+            start_s = start_dt.strftime("%Y-%m-%d")
+        days = max(1, min(30, int(window_days or 7)))
+        end_s = (start_dt + timedelta(days=days)).strftime("%Y-%m-%d")
+
+        with self._lock:
+            loops = self._load_open_loops_unlocked()
+            for item in loops:
+                if item.get("status") == "open" and (
+                    clean_topic in str(item.get("topic", ""))
+                    or str(item.get("topic", "")) in clean_topic
+                ):
+                    item["detail"] = clean_detail
+                    item["window_end"] = max(str(item.get("window_end", end_s)), end_s)
+                    self._save_open_loops_unlocked(loops)
+                    return {"ok": True, "status": "updated", "entry": item}
+
+            entry = {
+                "id": uuid.uuid4().hex[:10],
+                "topic": clean_topic,
+                "detail": clean_detail,
+                "window_start": start_s,
+                "window_end": end_s,
+                "status": "open",
+                "created_at": ref.strftime("%Y-%m-%d"),
+            }
+            loops.append(entry)
+            # Keep bounded list (latest 24 loops)
+            if len(loops) > 24:
+                loops = loops[-24:]
+            self._save_open_loops_unlocked(loops)
+            logger.info(f"[Memory] Added open loop: {clean_topic} ({start_s}..{end_s})")
+            return {"ok": True, "status": "added", "entry": entry}
+
+    def resolve_open_loop(self, keyword: str) -> dict[str, Any]:
+        """Mark matching open loop(s) as resolved."""
+        needle = (keyword or "").strip()
+        if not needle:
+            return {"ok": False, "error": "keyword 为空"}
+        with self._lock:
+            loops = self._load_open_loops_unlocked()
+            changed = 0
+            for item in loops:
+                if item.get("status") in ("open", "mentioned") and (
+                    needle in str(item.get("topic", ""))
+                    or needle in str(item.get("detail", ""))
+                ):
+                    item["status"] = "resolved"
+                    changed += 1
+            if changed:
+                self._save_open_loops_unlocked(loops)
+            return {"ok": changed > 0, "resolved": changed}
+
+    def get_active_open_loops(
+        self, *, today: str | None = None, limit: int = 3
+    ) -> list[dict[str, Any]]:
+        """Return currently active open loops within [window_start, window_end]; auto-archive expired."""
+        today_s = (today or "").strip() or _now_local().strftime("%Y-%m-%d")
+        with self._lock:
+            loops = self._load_open_loops_unlocked()
+            dirty = False
+            active: list[dict[str, Any]] = []
+            for item in loops:
+                if item.get("status") != "open":
+                    continue
+                end_s = str(item.get("window_end") or "")
+                start_s = str(item.get("window_start") or "")
+                if end_s and today_s > end_s:
+                    item["status"] = "expired"
+                    dirty = True
+                    continue
+                if start_s and today_s < start_s:
+                    continue
+                active.append(dict(item))
+            if dirty:
+                self._save_open_loops_unlocked(loops)
+            return active[-limit:]
+
+    def mark_loops_mentioned_in_reply(self, reply_text: str) -> int:
+        """Auto-transition an open loop to 'mentioned' once assistant naturally brings it up."""
+        text = (reply_text or "").strip()
+        if not text:
+            return 0
+        with self._lock:
+            loops = self._load_open_loops_unlocked()
+            changed = 0
+            for item in loops:
+                if item.get("status") != "open":
+                    continue
+                topic = str(item.get("topic") or "").strip()
+                if len(topic) >= 2 and topic in text:
+                    item["status"] = "mentioned"
+                    changed += 1
+            if changed:
+                self._save_open_loops_unlocked(loops)
+            return changed
+
+    # ---- Layer 3 (Alma): Idioculture & Interaction Strategy (idioculture.md) ----
+
+    def read_idioculture(self) -> str:
+        with self._lock:
+            if not self.idioculture_path.exists():
+                return ""
+            lines = [
+                line.rstrip()
+                for line in self.idioculture_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            return "\n".join(lines).strip()
+
+    def add_idioculture(self, note: str) -> dict[str, Any]:
+        """Persist a short shared inside joke, nickname, or interaction preference."""
+        clean = _BULLET_PREFIX_RE.sub("", (note or "").strip()).replace("\n", " ").strip()
+        if not clean:
+            return {"ok": False, "error": "内容为空"}
+        entry = f"- {clean[:100]}"
+        with self._lock:
+            existing = [
+                line.strip()
+                for line in self.idioculture_path.read_text(encoding="utf-8").splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ] if self.idioculture_path.exists() else []
+            for old in existing:
+                if clean == _BULLET_PREFIX_RE.sub("", old).strip() or (
+                    len(clean) >= 6 and clean in old
+                ):
+                    return {"ok": True, "status": "already_exists", "entry": old}
+            candidate = existing + [entry]
+            # Auto-trim oldest entries if exceeding bounded cap
+            while len(candidate) > 1 and sum(len(b) + 1 for b in candidate) > self.max_idioculture_chars:
+                candidate.pop(0)
+            header = "# 相处默契与共同梗（自动维护，也可随时手动编辑）\n"
+            tmp = self.idioculture_path.with_suffix(".md.tmp")
+            tmp.write_text(header + "\n".join(candidate) + "\n", encoding="utf-8")
+            os.replace(tmp, self.idioculture_path)
+            logger.info(f"[Memory] Added idioculture note: {entry}")
+            return {"ok": True, "status": "added", "entry": entry}
+
+    # ---- Layer 4 (Anthropology): Pull-Triggered Shared Third Object Observations ----
+
+    def get_ambient_observations(
+        self,
+        atmosphere: dict[str, Any] | None = None,
+        *,
+        today: str | None = None,
+        consume: bool = True,
+    ) -> list[str]:
+        """Compute 0-1 gentle, pull-triggered living-space/plant observations (never unprompted push)."""
+        today_s = (today or "").strip() or _now_local().strftime("%Y-%m-%d")
+        obs: list[str] = []
+        atmo = atmosphere or {}
+        hum = atmo.get("humidity_pct")
+        if isinstance(hum, (int, float)) and hum >= 80.0:
+            key = (today_s, "high_humidity")
+            if key not in self._daily_obs_shown:
+                obs.append(f"客厅此刻湿度偏高（{hum:.0f}%，广州天气偏潮，绿植盆土干得慢）")
+                if consume:
+                    self._daily_obs_shown.add(key)
+
+        # Check local calendar_cache.db for plants not watered in >= 14 days
+        cal_db = self.dir / "calendar_cache.db"
+        if not obs and cal_db.is_file():
+            try:
+                hot_text = self.read_hot_memory()
+                active_loops = self.get_active_open_loops(today=today_s, limit=10)
+                hold_text = hot_text + "\n" + "\n".join(
+                    f"{x.get('topic', '')} {x.get('detail', '')}" for x in active_loops
+                )
+                conn = sqlite3.connect(str(cal_db), timeout=2.0)
+                try:
+                    rows = conn.execute(
+                        "SELECT raw_ics FROM events WHERE raw_ics LIKE '%浇水%' LIMIT 200"
+                    ).fetchall()
+                finally:
+                    conn.close()
+                latest_by_plant: dict[str, str] = {}
+                for (raw_ics,) in rows:
+                    m_sum = re.search(r"SUMMARY[^:]*:([^\r\n]+)", str(raw_ics))
+                    m_dt = re.search(r"DTSTART[^:]*:(\d{8})", str(raw_ics))
+                    if not m_sum or not m_dt:
+                        continue
+                    summary = m_sum.group(1).strip()
+                    plant = summary.split()[0].split("浇水")[0].strip()
+                    if not plant or len(plant) > 12:
+                        continue
+                    dt_s = f"{m_dt.group(1)[:4]}-{m_dt.group(1)[4:6]}-{m_dt.group(1)[6:8]}"
+                    if dt_s <= today_s and dt_s > latest_by_plant.get(plant, ""):
+                        latest_by_plant[plant] = dt_s
+
+                today_dt = datetime.strptime(today_s, "%Y-%m-%d")
+                for plant, last_s in sorted(latest_by_plant.items(), key=lambda kv: kv[1]):
+                    # Respect explicit "暂不浇水 / 换盆" notes or open loops for this plant!
+                    if plant in hold_text and ("暂不浇水" in hold_text or "换盆" in hold_text):
+                        continue
+                    days_ago = (today_dt - datetime.strptime(last_s, "%Y-%m-%d")).days
+                    if 14 <= days_ago <= 45:
+                        key = (today_s, f"plant:{plant}")
+                        if key not in self._daily_obs_shown:
+                            obs.append(f"家里那盆{plant}距离上次浇水已经过去 {days_ago} 天了")
+                            if consume:
+                                self._daily_obs_shown.add(key)
+                            break
+            except Exception as exc:
+                logger.debug(f"[Memory] Ambient plant observation skipped: {exc}")
+
+        return obs[:1]
+
+    def build_background_notes(
+        self, atmosphere: dict[str, Any] | None = None
+    ) -> str:
+        """Assemble bounded Alma four-layer snapshot for frozen session system prompt."""
+        sections: list[str] = []
+        hot = self.read_hot_memory()
+        if hot:
+            sections.append(hot)
+        idio = self.read_idioculture()
+        if idio:
+            sections.append("【相处默契与共同梗】\n" + idio)
+        loops = self.get_active_open_loops(limit=3)
+        if loops:
+            loop_lines = "\n".join(
+                f"- {it['topic']}：{it['detail']}（时间窗 {it['window_start']}~{it['window_end']}，仅在聊天自然相关时顺口带一句，切勿生硬播报）"
+                for it in loops
+            )
+            sections.append("【心里顺手惦记的小事】\n" + loop_lines)
+        obs = self.get_ambient_observations(atmosphere, consume=True)
+        if obs:
+            sections.append(
+                "【当下生活微观察（仅在话题自然顺路时随口提，不强行插播）】\n"
+                + "\n".join(f"- {o}" for o in obs)
+            )
+        return "\n\n".join(sections).strip()
 
     # ---- Layer 2: Full Transcript Log + SQLite FTS5 (< 5ms) ----
 

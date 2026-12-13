@@ -16,7 +16,7 @@ use tokio::sync::oneshot;
 
 const STREAM_BUFFER_THRESHOLD: usize = 8192;
 const PLAY_CHUNK_SIZE: usize = 1024 * 1024; // 1MB chunks for WebSocket
-const PCM_START_BUFFER_MS: u32 = 240;
+const PCM_START_BUFFER_MS: u32 = 100;
 const PCM_STREAM_CHUNK_MS: u32 = 60;
 /// Max amount of audio (ms) the device may buffer ahead of real-time playback.
 /// Keeps interrupt latency bounded: on cancel, at most this much audio remains.
@@ -1084,7 +1084,124 @@ pub fn play_pcm(
     })
 }
 
+/// Continuous incremental PCM stream player for bidirectional WebSocket TTS.
+/// Opens ONE aplay session on the device and streams chunks with 100ms startup
+/// buffering, MAX_AHEAD_MS pacing, and instant playback_token barge-in cancel.
+#[pyclass]
+pub struct PcmStreamPlayer {
+    tx: std::sync::Mutex<Option<mpsc::Sender<Vec<u8>>>>,
+    done_rx: std::sync::Mutex<Option<oneshot::Receiver<()>>>,
+}
+
+#[pymethods]
+impl PcmStreamPlayer {
+    #[new]
+    #[pyo3(signature = (sample_rate=24000, playback_token=None))]
+    pub fn new(sample_rate: u32, playback_token: Option<u64>) -> Self {
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let token = playback_token.unwrap_or_else(begin_playback_session);
+        let rt = pyo3_async_runtimes::tokio::get_runtime();
+        rt.spawn(async move {
+            let mut playback_buffer = PcmPlaybackBuffer::new(sample_rate);
+            let mut player_started = false;
+            let mut playback_start: Option<Instant> = None;
+            let mut pcm_sent_bytes: usize = 0;
+
+            while let Some(chunk) = rx.recv().await {
+                if !is_playback_session_active(token) {
+                    break;
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
+                if !player_started {
+                    ensure_player_started().await;
+                    player_started = true;
+                }
+                playback_buffer.push(&chunk);
+                for pcm_chunk in playback_buffer.drain_ready_chunks() {
+                    let start = *playback_start.get_or_insert_with(Instant::now);
+                    let chunk_len = pcm_chunk.len();
+                    if !send_pcm(pcm_chunk, token).await {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    pcm_sent_bytes += chunk_len;
+                    throttle_if_needed(pcm_sent_bytes, sample_rate, start, token).await;
+                    if !is_playback_session_active(token) {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+            }
+
+            if player_started && is_playback_session_active(token) {
+                for pcm_chunk in playback_buffer.drain_remaining() {
+                    let start = *playback_start.get_or_insert_with(Instant::now);
+                    let chunk_len = pcm_chunk.len();
+                    if !send_pcm(pcm_chunk, token).await {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                    pcm_sent_bytes += chunk_len;
+                    throttle_if_needed(pcm_sent_bytes, sample_rate, start, token).await;
+                    if !is_playback_session_active(token) {
+                        let _ = done_tx.send(());
+                        return;
+                    }
+                }
+                if let Some(start) = playback_start {
+                    let total_audio_ms =
+                        pcm_sent_bytes as u128 * 1000 / (sample_rate as u128 * 2);
+                    let remaining_ms = total_audio_ms.saturating_sub(start.elapsed().as_millis());
+                    sleep_until_playback_finishes(remaining_ms, token).await;
+                }
+            }
+            let _ = done_tx.send(());
+        });
+
+        Self {
+            tx: std::sync::Mutex::new(Some(tx)),
+            done_rx: std::sync::Mutex::new(Some(done_rx)),
+        }
+    }
+
+    pub fn push<'py>(
+        &self,
+        py: Python<'py>,
+        pcm_chunk: Py<PyBytes>,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let data = pcm_chunk.as_bytes(py).to_vec();
+        let tx_opt = self.tx.lock().ok().and_then(|g| g.clone());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if let Some(tx) = tx_opt {
+                let _ = tx.send(data).await;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn close_input(&self) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.take();
+        }
+    }
+
+    pub fn finish<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        self.close_input();
+        let rx_opt = self.done_rx.lock().ok().and_then(|mut g| g.take());
+        pyo3_async_runtimes::tokio::future_into_py(py, async move {
+            if let Some(rx) = rx_opt {
+                let _ = rx.await;
+            }
+            Ok(())
+        })
+    }
+}
+
 pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PcmStreamPlayer>()?;
     m.add_function(wrap_pyfunction!(begin_playback_session, m)?)?;
     m.add_function(wrap_pyfunction!(tts_stream_play, m)?)?;
     m.add_function(wrap_pyfunction!(tts_stream_play_background, m)?)?;

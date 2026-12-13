@@ -123,7 +123,7 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "home_control",
-            "description": "通过本地 Home Assistant 查询家里各房间（客厅/卧室）的真实设备与温湿度、精准控制单个或多个设备，或在用户在米家 App 新增/删除/改名设备后重新同步米家设备列表。控制前如不确定 entity_id，先调 get_states 查看，再用 call_service 传入 entity_id 或 entity_ids 批量执行。",
+            "description": "通过本地 Home Assistant 查询家里各房间（客厅/卧室）的真实设备与温湿度、精准控制单个或多个设备，或在用户在米家 App 新增/删除/改名设备后重新同步米家设备列表。当 <home_devices> 已有目标 entity_id 时直接调 call_service；同时控制多盏灯或多项设备时务必在同一轮并发发出全部 call_service 调用，并可把简短自然的口头答应直接写在当轮正文中同步执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -501,8 +501,96 @@ async def _run_speaker_control(args: dict[str, Any]) -> str:
 _HA_DIR_CACHE: dict[str, Any] = {
     "text": "",
     "kelvin_bounds": {},
+    "atmosphere": {},
     "ts": 0.0,
 }
+
+
+def _compute_room_atmosphere(
+    parsed: list[tuple[str, str, str, str, str, str, str, str, str, str, str]],
+) -> dict[str, Any]:
+    """Build a compact anthropological room-atmosphere snapshot from HA entities."""
+    from datetime import datetime, timedelta, timezone
+    import os
+
+    try:
+        from zoneinfo import ZoneInfo
+
+        tz_name = os.environ.get("TZ", "Asia/Shanghai").strip() or "Asia/Shanghai"
+        now = datetime.now(ZoneInfo(tz_name))
+    except Exception:
+        now = datetime.now(timezone(timedelta(hours=8)))
+
+    bedroom_on: list[str] = []
+    bedroom_total = 0
+    living_on: list[str] = []
+    living_total = 0
+    temp_c: float | None = None
+    humidity_pct: float | None = None
+
+    for area, name, eid, state, dc, unit, *_rest in parsed:
+        st = state.lower()
+        if eid.startswith("light."):
+            if "卧室" in area:
+                bedroom_total += 1
+                if st == "on":
+                    bedroom_on.append(name)
+            elif "客厅" in area:
+                living_total += 1
+                if st == "on":
+                    living_on.append(name)
+        elif eid.startswith("sensor."):
+            try:
+                val = float(state)
+            except (TypeError, ValueError):
+                continue
+            if dc == "temperature" and temp_c is None:
+                temp_c = val
+            elif dc == "humidity" and humidity_pct is None:
+                humidity_pct = val
+
+    hour = now.hour
+    is_late_night = hour >= 23 or hour < 6
+    is_quiet_night = (hour < 6 and len(bedroom_on) == 0) or (
+        hour >= 23 and bedroom_total > 0 and len(bedroom_on) == 0
+    )
+
+    parts: list[str] = []
+    if is_quiet_night:
+        parts.append("深夜入睡静音期（卧室灯已全关）")
+    elif is_late_night:
+        parts.append(f"深夜时段（卧室亮着：{'、'.join(bedroom_on) or '无'}）")
+    elif 6 <= hour < 11:
+        parts.append("早晨时段")
+    elif 11 <= hour < 14:
+        parts.append("午间时段")
+    elif 14 <= hour < 18:
+        parts.append("下午时段")
+    else:
+        parts.append("傍晚居家时段")
+
+    if living_total > 0:
+        if living_on:
+            parts.append(f"客厅亮着 {len(living_on)} 盏灯")
+        else:
+            parts.append("客厅灯全关")
+
+    if temp_c is not None and humidity_pct is not None:
+        hum_note = "（广州偏潮湿）" if humidity_pct >= 80.0 else ""
+        parts.append(f"室内 {temp_c:.1f}°C / 湿度 {humidity_pct:.0f}%{hum_note}")
+    elif temp_c is not None:
+        parts.append(f"室内 {temp_c:.1f}°C")
+
+    return {
+        "hour": hour,
+        "is_late_night": is_late_night,
+        "is_quiet_night": is_quiet_night,
+        "bedroom_lights_on": len(bedroom_on),
+        "living_lights_on": len(living_on),
+        "temp_c": temp_c,
+        "humidity_pct": humidity_pct,
+        "summary": "，".join(parts),
+    }
 
 
 async def _fetch_clean_ha_entities(
@@ -598,6 +686,7 @@ async def _fetch_clean_ha_entities(
 
     _HA_DIR_CACHE["text"] = "\n".join(dir_lines)
     _HA_DIR_CACHE["kelvin_bounds"] = kelvin_bounds
+    _HA_DIR_CACHE["atmosphere"] = _compute_room_atmosphere(parsed)
     _HA_DIR_CACHE["ts"] = time.monotonic()
     return state_lines, dir_lines, kelvin_bounds
 
@@ -619,6 +708,30 @@ async def get_cached_home_directory(
     except Exception as exc:
         logger.debug(f"[Tools] Failed to refresh HA home directory: {exc}")
         return str(_HA_DIR_CACHE["text"])
+
+
+async def get_room_atmosphere(
+    session: aiohttp.ClientSession, *, ttl_seconds: float = 45.0
+) -> dict[str, Any]:
+    """Return cached room atmosphere snapshot (lights + indoor temp/humidity + quiet-night flag)."""
+    from core.ha import HAManager
+
+    if not HAManager._has_real_ha_token():
+        return {}
+    now = time.monotonic()
+    if _HA_DIR_CACHE.get("atmosphere") and (now - _HA_DIR_CACHE["ts"]) < ttl_seconds:
+        return dict(_HA_DIR_CACHE["atmosphere"])
+    try:
+        await _fetch_clean_ha_entities(session)
+        return dict(_HA_DIR_CACHE.get("atmosphere") or {})
+    except Exception as exc:
+        logger.debug(f"[Tools] Failed to refresh room atmosphere: {exc}")
+        return dict(_HA_DIR_CACHE.get("atmosphere") or {})
+
+
+def get_cached_room_atmosphere_sync() -> dict[str, Any]:
+    """Zero-latency non-blocking read of the most recent room atmosphere snapshot."""
+    return dict(_HA_DIR_CACHE.get("atmosphere") or {})
 
 
 async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]) -> str:

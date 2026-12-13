@@ -29,6 +29,7 @@ Configuration (``config.py``):
 import asyncio
 import json
 import os
+import re
 import time
 from typing import Any, Optional
 
@@ -36,6 +37,20 @@ import aiohttp
 
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
+
+# Fast <0.1ms pre-filter so pure conversational turns skip the 50-80ms L1 HA
+# local-intent HTTP round-trip while all smart-home utterances still hit L1.
+_HOME_INTENT_RE = re.compile(
+    r"(?:灯|开关|空调|温度|湿度|窗帘|风扇|插座|净化器|加湿器|客厅|卧室|书房|厨房|卫生间|"
+    r"全开|全关|调亮|调暗|亮度|色温|制冷|制热|几度|开着|关着|打开|关闭|调到|植物灯|床头灯|工作灯|"
+    r"turn\s+on|turn\s+off|light|lamp|ac\b|climate)",
+    re.IGNORECASE,
+)
+
+
+def looks_like_home_intent(text: str) -> bool:
+    """Return True if utterance plausibly targets a Home Assistant local intent."""
+    return bool(_HOME_INTENT_RE.search((text or "").strip()))
 
 
 def _is_invalid_agent_error(status: int, body: object) -> bool:
@@ -458,6 +473,9 @@ class HAManager:
         """
         if not cls._prefer_local_intents or not cls._has_real_ha_token():
             return None
+        if not looks_like_home_intent(text):
+            logger.debug("[L1] Skipped HA local intent probe for non-device chat turn")
+            return None
 
         local_agent = cls._local_agent_id or "conversation.home_assistant"
         status, body = await cls._request_conversation(text, local_agent, "")
@@ -500,10 +518,10 @@ class HAManager:
             if not filler_enabled:
                 return
             phrases = (
-                "嗯，我想想",
-                "唔，让我想一下",
-                "我想想哈",
-                "让我想想",
+                "嗯？",
+                "唔。",
+                "我想想哈。",
+                "让我想想。",
             )
             phrase = random.choice(phrases)
 
@@ -727,11 +745,104 @@ class HAManager:
         return cls._tts_speaker
 
     @classmethod
+    def _resolve_tts_runtime_params(
+        cls,
+        tts_speaker: str | None = None,
+        prosody: dict[str, Any] | None = None,
+    ) -> tuple[str, str, float, float, list[str] | None]:
+        """Resolve (api_key, speaker_id, speed, volume, instructions) with optional prosody override."""
+        tts_config = ConfigManager.instance().get_app_config("tts.doubao", {}) or {}
+        api_key = (
+            os.environ.get("DOUBAO_TTS_API_KEY", "").strip()
+            or str(tts_config.get("api_key") or "").strip()
+        )
+        speaker_id = (
+            tts_speaker
+            or cls.get_tts_speaker_for_session_key()
+            or os.environ.get("DOUBAO_TTS_VOICE", "").strip()
+            or tts_config.get("default_speaker", "zh_female_xiaohe_uranus_bigtts")
+        )
+        try:
+            speed = float(
+                os.environ.get("DOUBAO_TTS_SPEED")
+                or tts_config.get("speed", 1.0)
+            )
+        except (TypeError, ValueError):
+            speed = 1.0
+        volume = 1.0
+        raw_instructions = (
+            os.environ.get("DOUBAO_TTS_INSTRUCTIONS", "").strip()
+            or tts_config.get("instructions")
+        )
+        if isinstance(raw_instructions, str) and raw_instructions:
+            instructions: list[str] | None = [
+                part.strip()
+                for part in raw_instructions.replace("；", ";").replace("，", ",").split(";")
+                if part.strip()
+            ]
+        elif isinstance(raw_instructions, list):
+            instructions = [str(x).strip() for x in raw_instructions if str(x).strip()]
+        else:
+            instructions = None
+
+        if prosody:
+            if prosody.get("speed") is not None:
+                speed = max(0.75, min(1.3, float(prosody["speed"])))
+            if prosody.get("volume") is not None:
+                volume = max(0.4, min(1.5, float(prosody["volume"])))
+            if prosody.get("instructions"):
+                instructions = [
+                    str(x).strip()
+                    for x in prosody["instructions"]
+                    if str(x).strip()
+                ]
+        return api_key, speaker_id, speed, volume, instructions
+
+    @classmethod
+    def build_bidi_tts_session(
+        cls,
+        tts_speaker: str | None = None,
+        prosody: dict[str, Any] | None = None,
+    ):
+        """Create a DoubaoBidiSession when Doubao TTS 3.0 WS streaming is eligible, else None."""
+        from core.services.tts.doubao_bidi import (
+            DoubaoBidiSession,
+            bidi_tts_enabled,
+            is_doubao_v3_voice,
+        )
+
+        if not bidi_tts_enabled():
+            return None
+        resolved_voice = tts_speaker or cls.get_tts_speaker_for_session_key()
+        if resolved_voice == cls.XIAOAI_TTS_SPEAKER:
+            return None
+        api_key, speaker_id, speed, volume, instructions = cls._resolve_tts_runtime_params(
+            tts_speaker=resolved_voice,
+            prosody=prosody,
+        )
+        if (
+            not api_key
+            or api_key.startswith("YOUR_")
+            or api_key.startswith("replace-with-")
+            or not is_doubao_v3_voice(speaker_id)
+        ):
+            return None
+        return DoubaoBidiSession(
+            api_key=api_key,
+            speaker=speaker_id,
+            sample_rate=24000,
+            speed=speed,
+            volume=volume,
+            instructions=instructions,
+        )
+
+    @classmethod
     async def play_response_with_tts(
         cls,
         text: str,
         tts_speaker: str | None = None,
         playback_token: int | None = None,
+        prosody: dict[str, Any] | None = None,
     ) -> bool:
         """Synthesize text via Doubao TTS (with disk LRU PCM cache) and play it.
 
@@ -809,27 +920,10 @@ class HAManager:
             )
             resolved_format = tts.resolve_audio_format(text)
             use_stream = tts_config.get("stream", False)
-            try:
-                speed = float(
-                    os.environ.get("DOUBAO_TTS_SPEED")
-                    or tts_config.get("speed", 1.0)
-                )
-            except (TypeError, ValueError):
-                speed = 1.0
-            raw_instructions = (
-                os.environ.get("DOUBAO_TTS_INSTRUCTIONS", "").strip()
-                or tts_config.get("instructions")
+            _, _, speed, _, context_texts = cls._resolve_tts_runtime_params(
+                tts_speaker=speaker_id,
+                prosody=prosody,
             )
-            if isinstance(raw_instructions, str) and raw_instructions:
-                context_texts = [
-                    part.strip()
-                    for part in raw_instructions.replace("；", ";").replace("，", ",").split(";")
-                    if part.strip()
-                ]
-            elif isinstance(raw_instructions, list):
-                context_texts = [str(x).strip() for x in raw_instructions if str(x).strip()]
-            else:
-                context_texts = None
 
             import open_xiaoai_server
 

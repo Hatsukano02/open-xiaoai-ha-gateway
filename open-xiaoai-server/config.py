@@ -154,8 +154,6 @@ APP_CONFIG = {
             "filter_length": 640,
             "max_gain": 16.0,
         },
-        "gain": 5.0,
-        "conversation_gain": 1.5,
     },
     "asr": {
         "model": "paraformer",

@@ -1,5 +1,6 @@
 use reqwest::Client;
 use serde_json::{json, Value};
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::AsyncBufReadExt;
 use tokio::sync::mpsc;
@@ -9,6 +10,24 @@ use tokio_stream::StreamExt;
 const DEFAULT_URL: &str = "https://openspeech.bytedance.com/api/v3/tts/unidirectional";
 const TTS3_URL_PREFIX: &str = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech";
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Process-wide HTTP/2 + TCP keep-alive client pool so consecutive Doubao TTS
+/// requests skip repeated DNS + TCP + TLS handshakes (~70-150ms saved per call).
+fn shared_http_client() -> Result<&'static Client, String> {
+    static CLIENT: OnceLock<Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            Client::builder()
+                .timeout(REQUEST_TIMEOUT)
+                .pool_idle_timeout(Duration::from_secs(90))
+                .pool_max_idle_per_host(4)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|e| format!("Client build error: {}", e))
+        })
+        .as_ref()
+        .map_err(|e| e.clone())
+}
 
 /// Doubao TTS client (supports TTS 3.0, TTS 2.0, and TTS 1.0)
 pub struct DoubaoStreamClient {
@@ -254,10 +273,7 @@ impl DoubaoStreamClient {
             text.chars().count()
         );
 
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| format!("Client build error: {}", e))?;
+        let client = shared_http_client()?;
 
         let payload = self.build_payload(text, format, sample_rate, speed, context_texts, emotion);
 
@@ -359,10 +375,7 @@ impl DoubaoStreamClient {
             text.chars().count()
         );
 
-        let client = Client::builder()
-            .timeout(REQUEST_TIMEOUT)
-            .build()
-            .map_err(|e| format!("Client build error: {}", e))?;
+        let client = shared_http_client()?;
 
         let payload = self.build_payload(text, format, sample_rate, speed, context_texts, emotion);
 

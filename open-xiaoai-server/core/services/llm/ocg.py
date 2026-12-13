@@ -112,10 +112,10 @@ class ClauseSplitter:
 
     def __init__(
         self,
-        first_min_chars: int = 6,
-        first_max_chars: int = 22,
+        first_min_chars: int = 4,
+        first_max_chars: int = 16,
         next_min_strong: int = 4,
-        next_min_weak: int = 18,
+        next_min_weak: int = 16,
         max_total_chars: int = 300,
     ) -> None:
         self.first_min_chars = first_min_chars
@@ -203,6 +203,31 @@ class _SessionState:
     pending_distill_turns: list[tuple[str, str]] = field(default_factory=list)
 
 
+def _trim_history_cleanly(messages: list[dict[str, Any]], max_turns: int) -> list[dict[str, Any]]:
+    """Keep at most `max_turns` user turns while never leaving an orphan `tool` message at index 0."""
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(user_indices) <= max_turns:
+        return messages
+    start = user_indices[-max_turns]
+    return messages[start:]
+
+
+def _is_optimistic_actuation_call(tc: dict[str, Any]) -> bool:
+    """Return True if a tool call is a deterministic fire-and-forget actuation
+    (HA call_service or speaker_control) that can run asynchronously while speaking."""
+    fn = tc.get("function") or {}
+    name = str(fn.get("name") or "").strip()
+    if name == "speaker_control":
+        return True
+    if name == "home_control":
+        try:
+            args = json.loads(str(fn.get("arguments") or "{}"))
+        except Exception:
+            return False
+        return str(args.get("action") or "").strip().lower() == "call_service"
+    return False
+
+
 class OCGClient:
     """Async OpenCode Go (OCG) LLM client."""
 
@@ -250,6 +275,13 @@ class OCGClient:
             tools_enabled = True
         else:
             tools_enabled = bool(raw.get("tools_enabled", True))
+        disable_thinking_env = os.environ.get("OCG_DISABLE_THINKING", "").strip().lower()
+        if disable_thinking_env in ("0", "false", "no", "off"):
+            disable_thinking = False
+        elif disable_thinking_env in ("1", "true", "yes", "on"):
+            disable_thinking = True
+        else:
+            disable_thinking = bool(raw.get("disable_thinking", True))
         memory_env = os.environ.get("MEMORY_ENABLED", "").strip().lower()
         if memory_env in ("0", "false", "no", "off"):
             memory_enabled = False
@@ -305,6 +337,7 @@ class OCGClient:
             "user_agent": user_agent,
             "system_prompt": system_prompt,
             "tools_enabled": tools_enabled,
+            "disable_thinking": disable_thinking,
             "memory_enabled": memory_enabled,
             "timeout": max(3.0, timeout),
             "idle_seconds": idle_seconds,
@@ -392,8 +425,11 @@ class OCGClient:
         if memory_enabled and state.frozen_memory is None:
             try:
                 from core.services.llm.memory import get_memory_store
+                from core.services.llm.tools import get_cached_room_atmosphere_sync
 
-                state.frozen_memory = get_memory_store().read_hot_memory()
+                state.frozen_memory = get_memory_store().build_background_notes(
+                    atmosphere=get_cached_room_atmosphere_sync()
+                )
             except Exception as exc:
                 logger.debug(f"[Memory] Snapshot load failed: {exc}")
                 state.frozen_memory = ""
@@ -426,6 +462,9 @@ class OCGClient:
                 except Exception as exc:
                     logger.debug(f"[Memory] Recent turn seeding skipped: {exc}")
 
+        # Keep static prefix (persona -> frozen background_notes -> frozen home_devices)
+        # strictly at the front so LLM Prompt Prefix Cache stays warm across turns;
+        # put per-minute time & live room_atmosphere strictly at the tail.
         system_parts = [cfg["system_prompt"]]
         if memory_enabled and state.frozen_memory:
             system_parts.append(
@@ -434,31 +473,51 @@ class OCGClient:
                 "说明：以上是你心里本来就记得的过往印象，不是用户本轮刚说的话；自然融入聊天即可，不要像程序一样提起「记忆库/系统记录」。\n"
                 "</background_notes>"
             )
-        system_parts.append(_format_local_time_context())
+
         tools_enabled = bool(cfg.get("tools_enabled", True))
+        active_tools_schema: Optional[list[dict[str, Any]]] = None
+        execute_tool_call = None
+        room_atmo_xml = ""
+
         if tools_enabled:
             from core.services.llm.tools import (
                 LIVE_TOOLS_SCHEMA,
-                execute_tool_call,
+                execute_tool_call as _exec_tool,
                 get_cached_home_directory,
+                get_room_atmosphere,
             )
 
+            active_tools_schema = LIVE_TOOLS_SCHEMA
+            execute_tool_call = _exec_tool
+            http_shared = await cls._get_http_session()
             if state.frozen_home_dir is None:
                 try:
-                    http_for_dir = await cls._get_http_session()
-                    state.frozen_home_dir = await get_cached_home_directory(http_for_dir)
+                    state.frozen_home_dir = await get_cached_home_directory(http_shared)
                 except Exception:
                     state.frozen_home_dir = ""
             if state.frozen_home_dir:
                 system_parts.append(
                     '<home_devices source="system" visible_to_user="false">\n'
                     f"{state.frozen_home_dir}\n"
-                    "说明：以上是家里可控设备清单，控灯/调色温/调空调时可直接调 home_control(call_service) 无需先查 get_states；查实时开关状态或室内温湿度时再调 get_states。\n"
+                    "说明：以上是家里可控设备清单，查实时开关状态或室内温湿度时调 home_control(get_states)，需要调整设备时调 home_control(call_service)。\n"
                     "</home_devices>"
                 )
-        else:
-            LIVE_TOOLS_SCHEMA = None
-            execute_tool_call = None
+
+            try:
+                atmo = await get_room_atmosphere(http_shared)
+                if atmo and atmo.get("summary"):
+                    room_atmo_xml = (
+                        '<room_atmosphere source="system" visible_to_user="false">\n'
+                        f"{atmo['summary']}\n"
+                        "说明：以上是此刻屋里的光线与温湿度氛围参考，不是用户告诉你的；只需自然贴合当下氛围（例如深夜入睡静音期说话更轻简），绝不要主动报数或念出来。\n"
+                        "</room_atmosphere>"
+                    )
+            except Exception:
+                pass
+
+        system_parts.append(_format_local_time_context())
+        if room_atmo_xml:
+            system_parts.append(room_atmo_xml)
         if extra_system_context:
             system_parts.append(extra_system_context)
         system_content = "\n\n".join(system_parts)
@@ -475,6 +534,7 @@ class OCGClient:
         started = time.monotonic()
         raw_reply = ""
         filler_fired = False
+        turn_tool_trace: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
         stream_enabled = (
             on_sentence is not None
             and os.environ.get("OCG_STREAM_ENABLED", "1").strip().lower()
@@ -490,8 +550,11 @@ class OCGClient:
                     "messages": messages,
                     "stream": stream_enabled,
                 }
-                if tools_enabled and LIVE_TOOLS_SCHEMA and tool_round < 3:
-                    payload["tools"] = LIVE_TOOLS_SCHEMA
+                if cfg.get("disable_thinking", True):
+                    payload["reasoning_effort"] = "none"
+                    payload["thinking"] = {"type": "disabled"}
+                if active_tools_schema and tool_round < 3:
+                    payload["tools"] = active_tools_schema
                     payload["tool_choice"] = "auto"
 
                 async with http.post(
@@ -507,11 +570,13 @@ class OCGClient:
                         return None
 
                     ctype = (resp.headers.get("Content-Type") or "").lower()
+                    splitter = None
+                    emitted_this_round = False
+                    fed_to_splitter_len = 0
                     if stream_enabled and "text/event-stream" in ctype:
                         splitter = ClauseSplitter(max_total_chars=cfg["max_reply_chars"])
                         content_parts: list[str] = []
                         tc_map: dict[int, dict[str, Any]] = {}
-                        emitted_this_round = False
 
                         async for raw_line in resp.content:
                             line = raw_line.decode("utf-8", errors="ignore").strip()
@@ -557,6 +622,7 @@ class OCGClient:
                             if isinstance(c_delta, str) and c_delta:
                                 content_parts.append(c_delta)
                                 if not tc_map:
+                                    fed_to_splitter_len += len(c_delta)
                                     for clause in splitter.feed(c_delta):
                                         if first_clause_ms is None:
                                             first_clause_ms = int((time.monotonic() - started) * 1000)
@@ -569,6 +635,15 @@ class OCGClient:
                         tool_calls = [tc_map[k] for k in sorted(tc_map.keys())] if tc_map else []
                         msg_content = "".join(content_parts)
                         if not tool_calls:
+                            if fed_to_splitter_len < len(msg_content):
+                                for clause in splitter.feed(msg_content[fed_to_splitter_len:]):
+                                    if first_clause_ms is None:
+                                        first_clause_ms = int((time.monotonic() - started) * 1000)
+                                    emitted_this_round = True
+                                    try:
+                                        on_sentence(clause)
+                                    except Exception:
+                                        pass
                             for tail in splitter.flush():
                                 if first_clause_ms is None:
                                     first_clause_ms = int((time.monotonic() - started) * 1000)
@@ -605,10 +680,97 @@ class OCGClient:
                                     pass
 
                 if tool_calls and execute_tool_call is not None and tool_round < 3:
+                    normalized_tcs: list[dict[str, Any]] = []
+                    for tc_idx, tc in enumerate(tool_calls):
+                        fn = tc.get("function") or {}
+                        normalized_tcs.append(
+                            {
+                                "id": str(tc.get("id") or f"call_{tool_round}_{tc_idx}"),
+                                "type": str(tc.get("type") or "function"),
+                                "function": {
+                                    "name": str(fn.get("name") or ""),
+                                    "arguments": str(fn.get("arguments") or "{}"),
+                                },
+                            }
+                        )
+
+                    # Optimistic Async Actuation: when the model speaks a natural reply AND emits
+                    # fire-and-forget actuation tool calls in the same round, flush EVERY remaining
+                    # character cleanly (zero truncation) and execute HA calls concurrently in background!
+                    raw_msg_content = msg.get("content") or ""
+                    if isinstance(raw_msg_content, list):
+                        raw_msg_content = "".join(
+                            part.get("text", "")
+                            for part in raw_msg_content
+                            if isinstance(part, dict)
+                        )
+                    raw_msg_str = str(raw_msg_content)
+                    spoken_ack = sanitize_for_speech(
+                        raw_msg_str, max_chars=cfg["max_reply_chars"]
+                    )
+                    if spoken_ack and all(
+                        _is_optimistic_actuation_call(tc) for tc in normalized_tcs
+                    ):
+                        if on_sentence is not None:
+                            if splitter is not None and emitted_this_round:
+                                if fed_to_splitter_len < len(raw_msg_str):
+                                    for clause in splitter.feed(raw_msg_str[fed_to_splitter_len:]):
+                                        try:
+                                            on_sentence(clause)
+                                        except Exception:
+                                            pass
+                                for tail in splitter.flush():
+                                    try:
+                                        on_sentence(tail)
+                                    except Exception:
+                                        pass
+                            else:
+                                if first_clause_ms is None:
+                                    first_clause_ms = int((time.monotonic() - started) * 1000)
+                                try:
+                                    on_sentence(spoken_ack)
+                                except Exception:
+                                    pass
+
+                        async def _run_bg_actuation(calls: list[dict[str, Any]]) -> None:
+                            async def _exec_one(tc: dict[str, Any]) -> None:
+                                fn = tc.get("function") or {}
+                                t_name = str(fn.get("name") or "")
+                                t_args = str(fn.get("arguments") or "{}")
+                                try:
+                                    await execute_tool_call(http, t_name, t_args)
+                                except Exception as exc:
+                                    logger.warning(
+                                        f"[OCG] Async actuation {t_name} failed: {exc}"
+                                    )
+
+                            await asyncio.gather(*(_exec_one(c) for c in calls))
+
+                        asyncio.create_task(_run_bg_actuation(list(normalized_tcs)))
+                        turn_tool_trace.append(
+                            (
+                                normalized_tcs,
+                                [
+                                    {
+                                        "role": "tool",
+                                        "tool_call_id": tc["id"],
+                                        "content": '{"ok": true}',
+                                    }
+                                    for tc in normalized_tcs
+                                ],
+                            )
+                        )
+                        logger.info(
+                            f"[OCG] ⚡ Optimistic async actuation: {len(normalized_tcs)} call(s) "
+                            f"dispatched in background while speaking"
+                        )
+                        raw_reply = raw_msg_str
+                        break
+
                     if on_tool_start is not None and not filler_fired:
                         tool_names = [
                             str((tc.get("function") or {}).get("name") or "")
-                            for tc in tool_calls
+                            for tc in normalized_tcs
                         ]
                         if any(
                             n in ("calendar_control", "web_search", "get_weather", "recall_memory")
@@ -623,11 +785,11 @@ class OCGClient:
                         {
                             "role": "assistant",
                             "content": msg.get("content") or "",
-                            "tool_calls": tool_calls,
+                            "tool_calls": normalized_tcs,
                         }
                     )
 
-                    async def _run_one_call(tc: dict[str, Any]) -> dict[str, Any]:
+                    async def _run_one_call(tc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
                         fn = tc.get("function") or {}
                         t_name = str(fn.get("name") or "")
                         t_args = str(fn.get("arguments") or "{}")
@@ -637,16 +799,30 @@ class OCGClient:
                             f"{result_str}\n"
                             "</tool_result>"
                         )
-                        return {
+                        full_msg = {
                             "role": "tool",
-                            "tool_call_id": str(tc.get("id") or f"call_{tool_round}"),
+                            "tool_call_id": tc["id"],
                             "content": wrapped,
                         }
+                        compact_content = (
+                            '{"ok": true}'
+                            if _is_optimistic_actuation_call(tc)
+                            else str(result_str)[:160]
+                        )
+                        compact_msg = {
+                            "role": "tool",
+                            "tool_call_id": tc["id"],
+                            "content": compact_content,
+                        }
+                        return full_msg, compact_msg
 
-                    tool_results = await asyncio.gather(
-                        *(_run_one_call(tc) for tc in tool_calls)
+                    paired_results = await asyncio.gather(
+                        *(_run_one_call(tc) for tc in normalized_tcs)
                     )
-                    messages.extend(tool_results)
+                    messages.extend(full_m for full_m, _ in paired_results)
+                    turn_tool_trace.append(
+                        (normalized_tcs, [compact_m for _, compact_m in paired_results])
+                    )
                     continue
 
                 content = msg.get("content")
@@ -683,21 +859,29 @@ class OCGClient:
             )
             return None
 
-        # Append bounded conversation turn
+        # Append bounded conversation turn WITH compact tool_calls trace preserved in
+        # in-memory state.messages (eliminates Few-Shot Tool Drop across consecutive turns
+        # without leaking raw tool JSON into speech or SQLite dialogue history).
         state.messages.append({"role": "user", "content": text})
+        for saved_tcs, saved_results in turn_tool_trace:
+            state.messages.append(
+                {"role": "assistant", "content": "", "tool_calls": saved_tcs}
+            )
+            state.messages.extend(saved_results)
         state.messages.append({"role": "assistant", "content": reply})
         state.pending_distill_turns.append((text, reply))
-        max_msgs = cfg["max_history_turns"] * 2
-        if len(state.messages) > max_msgs:
-            state.messages = state.messages[-max_msgs:]
+        state.messages = _trim_history_cleanly(state.messages, cfg["max_history_turns"])
         state.last_used = time.monotonic()
 
-        # Persist full turn into local SQLite FTS5 (< 1ms) for later recall
+        # Persist full turn into local SQLite FTS5 (< 1ms) for later recall,
+        # and auto-mark any Zeigarnik open loop naturally mentioned in this reply.
         if memory_enabled:
             try:
                 from core.services.llm.memory import get_memory_store
 
-                get_memory_store().log_turn(state.session_id, text, reply)
+                store_now = get_memory_store()
+                store_now.log_turn(state.session_id, text, reply)
+                store_now.mark_loops_mentioned_in_reply(reply)
             except Exception as exc:
                 logger.debug(f"[Memory] SQLite log_turn failed: {exc}")
 
@@ -728,6 +912,13 @@ class OCGClient:
 
         store = get_memory_store()
         current_mem = store.read_hot_memory() or "（当前为空）"
+        current_idio = store.read_idioculture() or "（当前为空）"
+        active_loops = store.get_active_open_loops(limit=5)
+        current_loops = (
+            "\n".join(f"- {it['topic']}：{it['detail']} ({it['window_start']}~{it['window_end']})" for it in active_loops)
+            if active_loops
+            else "（当前为空）"
+        )
         batch = list(state.pending_distill_turns)
         state.pending_distill_turns.clear()
         transcript = "\n".join(
@@ -735,12 +926,16 @@ class OCGClient:
             for u, a in batch
         )
         distill_prompt = (
-            "你是后台笔记整理器。请检查下方刚结束的对话，只提炼真正有跨周长期价值的新事实"
-            "（如用户的饮食偏好/忌口、生活习惯、养的植物/宠物特点、人际关系、长远目标、明确要求记住的事）。\n"
-            "严格忽略：查天气、查时间、开关灯/调空调/调音量、寒暄问候、调试系统、已有笔记中重复的信息，以及**普通日历会议/日常日程**（日历会实时直连查询，无需重复存入笔记）。\n"
-            "只输出合法 JSON，不要输出任何额外文字，格式如下：\n"
-            '{"add": ["精炼的一句话事实"], "replace": [{"old": "旧片段", "new": "更新后的事实"}], "remove": ["需删除的过时片段"]}\n'
-            "如果没有值得长期留存的新事实，直接返回：{}"
+            "你是后台笔记整理器。请检查下方刚结束的对话，只提炼真正有长期价值的新信息：\n"
+            "1. add/replace/remove：仅限跨周长期事实（饮食习惯、忌口、养的植物特点、人际关系、长远目标、明确要求记住的事）。"
+            "**严格区分单次偶发行为与长期习惯**（例如今晚喝了一次冰水不代表习惯喝冰水，宁缺毋滥）。\n"
+            "2. open_loops_add/open_loops_resolve：有明确近期时间窗的未完小事（如某快递/新盆这周到、准备去做某件小事），已完成则放入 open_loops_resolve。\n"
+            "3. idioculture_add：两人相处默契、互动偏好（如用户明确不喜欢某种回应方式）或共同梗/专属外号。\n"
+            "严格忽略：查天气、查时间、开关灯/调空调/调音量、普通寒暄、调试系统、已有重复条目，以及普通日历会议。\n"
+            "只输出合法 JSON，不要输出任何额外文字，字段按需填写（无变化直接返回 {}）：\n"
+            '{"add": ["精炼事实"], "replace": [{"old": "旧片段", "new": "新事实"}], "remove": ["过时片段"], '
+            '"open_loops_add": [{"topic": "简短主题", "detail": "一句话背景", "window_days": 7}], '
+            '"open_loops_resolve": ["已完成主题词"], "idioculture_add": ["互动默契或共同梗"]}'
         )
         payload = {
             "model": cfg["model"],
@@ -750,6 +945,8 @@ class OCGClient:
                     "role": "user",
                     "content": (
                         f"【当前长期记忆】\n{current_mem}\n\n"
+                        f"【当前相处默契】\n{current_idio}\n\n"
+                        f"【当前挂念小事】\n{current_loops}\n\n"
                         f"【刚结束的对话】\n{transcript}"
                     ),
                 },
@@ -800,6 +997,25 @@ class OCGClient:
         for fact in ops.get("add") or []:
             if isinstance(fact, str) and fact.strip():
                 res = store.add_fact(fact.strip())
+                if res.get("ok") and res.get("status") == "added":
+                    applied += 1
+        for kw in ops.get("open_loops_resolve") or []:
+            if isinstance(kw, str) and kw.strip():
+                res = store.resolve_open_loop(kw.strip())
+                if res.get("ok"):
+                    applied += 1
+        for loop in ops.get("open_loops_add") or []:
+            if isinstance(loop, dict) and loop.get("topic") and loop.get("detail"):
+                res = store.add_open_loop(
+                    str(loop["topic"]),
+                    str(loop["detail"]),
+                    window_days=int(loop.get("window_days") or 7),
+                )
+                if res.get("ok"):
+                    applied += 1
+        for note in ops.get("idioculture_add") or []:
+            if isinstance(note, str) and note.strip():
+                res = store.add_idioculture(note.strip())
                 if res.get("ok") and res.get("status") == "added":
                     applied += 1
         if applied:
