@@ -27,3 +27,4 @@ config-local.py
 .DS_Store
 *.log
 tests/*.wav
+open-xiaoai-server/memory/

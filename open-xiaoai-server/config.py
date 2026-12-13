@@ -1,4 +1,6 @@
 import os
+import random
+
 
 def _parse_wakeup_keywords() -> list[str]:
     raw = os.environ.get("WAKEUP_KEYWORDS", "").strip()
@@ -8,9 +10,42 @@ def _parse_wakeup_keywords() -> list[str]:
     return items or ["海绵宝宝", "你好小薇"]
 
 
+def _parse_reply_pool(raw: str, default: list[str]) -> list[str]:
+    text = (raw or "").strip()
+    if not text:
+        return list(default)
+    if text.lower() in ("off", "none"):
+        return []
+    # Prefer '|' separator so phrases may freely contain Chinese commas (e.g. "哎，我在呢|怎么了？")
+    sep = "|" if "|" in text else ","
+    items = [item.strip() for item in text.split(sep) if item.strip()]
+    return items or list(default)
+
+
+_LAST_PICKED: dict[str, str] = {}
+
+
+def _pick_reply(key: str, pool: list[str]) -> str:
+    if not pool:
+        return ""
+    if len(pool) == 1:
+        return pool[0]
+    last = _LAST_PICKED.get(key)
+    candidates = [p for p in pool if p != last] or pool
+    choice = random.choice(candidates)
+    _LAST_PICKED[key] = choice
+    return choice
+
+
 WAKEUP_KEYWORDS = _parse_wakeup_keywords()
 WAKEUP_REPLY = os.environ.get("WAKEUP_REPLY", "").strip()
-WAKEUP_EXIT_REPLY = os.environ.get("WAKEUP_EXIT_REPLY", "好嘞，有事叫我").strip()
+WAKEUP_REPLY_POOL = _parse_reply_pool(
+    WAKEUP_REPLY, ["嗯？", "干嘛呀？", "怎么啦？", "嗯，我在呢", "咋啦？"]
+)
+WAKEUP_EXIT_REPLY = os.environ.get("WAKEUP_EXIT_REPLY", "好哦，拜拜").strip()
+WAKEUP_EXIT_REPLY_POOL = _parse_reply_pool(
+    WAKEUP_EXIT_REPLY, ["好哦，拜拜", "嗯呐，拜拜", "拜拜啦", "好嘛，拜拜", "嗯，拜拜"]
+)
 
 # 单角色默认留空（如需多唤醒词分流不同 HA Agent，可按需填入）
 AGENT_ROUTES = {}
@@ -24,12 +59,12 @@ async def before_wakeup(speaker, text, source, app):
         for keyword, agent_id in AGENT_ROUTES.items():
             if keyword in text:
                 app.set_ha_agent_id(agent_id)
-                reply = WAKEUP_REPLY or f"{keyword}来了"
+                reply = _pick_reply(f"route:{keyword}", WAKEUP_REPLY_POOL) or f"{keyword}来了"
                 await HAManager.play_response_with_tts(reply)
                 return "ha"
 
-        reply = WAKEUP_REPLY or "我在"
-        if reply.lower() not in ("off", "none"):
+        reply = _pick_reply("wakeup", WAKEUP_REPLY_POOL)
+        if reply:
             await HAManager.play_response_with_tts(reply)
         return "ha"
 
@@ -49,10 +84,11 @@ async def before_wakeup(speaker, text, source, app):
 async def after_wakeup(speaker, source=None, session_key=None, reason="timeout"):
     """退出唤醒状态时的提示语：超时静默结束，仅主动道别时回应。"""
     if source == "ha" and reason == "exit":
-        if WAKEUP_EXIT_REPLY and WAKEUP_EXIT_REPLY.lower() not in ("off", "none"):
+        reply = _pick_reply("exit", WAKEUP_EXIT_REPLY_POOL)
+        if reply:
             from core.ha import HAManager
 
-            await HAManager.play_response_with_tts(WAKEUP_EXIT_REPLY)
+            await HAManager.play_response_with_tts(reply)
 
 
 APP_CONFIG = {
@@ -89,22 +125,27 @@ APP_CONFIG = {
     "oneshot": {
         "enabled": os.environ.get("ONESHOT_ENABLED", "1").strip().lower()
         in ("1", "true", "yes", "on"),
-        "probe_ms": int(os.environ.get("ONESHOT_PROBE_MS", "380") or "380"),
-        "min_speech_ms": 160,
-        "vad_threshold": 0.28,
+        "probe_ms": int(os.environ.get("ONESHOT_PROBE_MS", "220") or "220"),
+        "min_speech_ms": 140,
+        "vad_threshold": 0.25,
     },
     "kws": {
         "keywords_score": 0.8,
         "keywords_threshold": 0.08,
         "vad_threshold": 0.02,
         "min_silence_duration": 480,
+        "preroll_ms": 192,
     },
     "vad": {
-        "threshold": 0.20,
-        "min_speech_duration": 250,
+        "threshold": 0.15,
+        "min_speech_duration": 220,
         "min_silence_duration": 380,
     },
     "audio_input": {
+        # KWS 专用远场微增益（仅作用于唤醒检测，不影响对话 ASR）
+        "gain": float(os.environ.get("KWS_INPUT_GAIN", "2.0") or "2.0"),
+        # 对话 VAD/ASR 专用远场微增益（适配卧室轻声说话，AEC3 残余本底极低）
+        "conversation_gain": float(os.environ.get("CONVERSATION_INPUT_GAIN", "1.5") or "1.5"),
         # OH2P 硬件参考音 SpeexDSP AEC 配置（也可由环境变量 AUDIO_INPUT_AEC_MODE 覆盖）
         "aec": {
             "enabled": os.environ.get("AUDIO_INPUT_AEC_MODE", "mono").strip().lower()

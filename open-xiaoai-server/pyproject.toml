@@ -6,10 +6,12 @@ requires-python = ">=3.12"
 dependencies = [
     "aiohttp>=3.9.0",
     "asyncio>=3.4.3",
+    "icalendar>=6.1.0",
     "maturin>=1.8.3",
     "numpy>=2.2.3",
     "onnxruntime==1.23.2",
     "pypinyin>=0.54.0",
+    "recurring-ical-events>=3.3.0",
     "requests>=2.32.3",
     "sentencepiece>=0.2.0",
     "sherpa-onnx>=1.12.26",

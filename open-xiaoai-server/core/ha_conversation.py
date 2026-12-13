@@ -253,9 +253,11 @@ class HAAssistConversationController:
     async def _conversation_loop(self):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
 
+        barge_in_init = self._barge_in_enabled()
         if self._pending_initial_text:
             # One-shot wakeup: skip initial beep and go straight to answering.
-            await self._start_recording()
+            if not barge_in_init:
+                await self._start_recording()
         elif _NOTIFY_PCM:
             await self._stop_recording()
             logger.debug("Recording stopped", module=self.LOG_MODULE)
@@ -263,7 +265,11 @@ class HAAssistConversationController:
             await self._start_recording()
             logger.debug("Ready to listen", module=self.LOG_MODULE)
         else:
-            await self._start_recording()
+            # In continuous AEC barge-in mode, arecord is ALREADY streaming continuously;
+            # calling start_recording() here needlessly kills & respawns arecord on OH2P,
+            # dropping the first ~0.5-1s of user speech.
+            if not barge_in_init:
+                await self._start_recording()
             logger.debug("Ready to listen (silent cue)", module=self.LOG_MODULE)
 
         while self.active:
@@ -275,6 +281,17 @@ class HAAssistConversationController:
                 if self.uses_xiaoai_asr():
                     await self._stop_xiaoai_native_listening()
                 await self._call_after_wakeup(reason=result)
+                # Fire-and-forget Hermes-style async memory distillation (0ms UX cost)
+                try:
+                    from core.services.llm.ocg import OCGClient
+
+                    asyncio.create_task(
+                        OCGClient.distill_session(
+                            getattr(self.backend, "_session_key", None) or "default"
+                        )
+                    )
+                except Exception:
+                    pass
                 break
             elif result == "error":
                 break
@@ -343,13 +360,76 @@ class HAAssistConversationController:
                         await self._start_recording()
                 return "continue"
 
-        # 4. Send to L1 (HA local intent) -> L2 (OCG LLM / HA Agent).
-        #    Kick off the backend request immediately while optionally playing
-        #    the short send cue in parallel — never block LLM start!
-        llm_task = asyncio.create_task(self.backend.send_with_status(text))
+        # 4. Send to L1 (HA local intent) -> L2 (OCG streaming LLM / HA Agent).
+        #    When OCG streams clauses via `on_sentence`, Doubao TTS starts speaking
+        #    on the very first clause (~1.4s) while later clauses are still generating!
+        sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
+        first_chunk_ready = asyncio.Event()
+        streamed_any = False
+
+        def _on_sentence(chunk: str) -> None:
+            nonlocal streamed_any
+            cleaned = (chunk or "").strip()
+            if not cleaned:
+                return
+            streamed_any = True
+            sentence_queue.put_nowait(cleaned)
+            first_chunk_ready.set()
+
+        supports_streaming = (
+            "on_sentence" in inspect.signature(self.backend.send_with_status).parameters
+            and not self.uses_xiaoai_asr()
+            and self.backend.get_tts_speaker_for_session_key()
+            != getattr(self.backend, "XIAOAI_TTS_SPEAKER", "xiaoai")
+        )
+
+        async def _run_backend():
+            try:
+                if supports_streaming:
+                    return await self.backend.send_with_status(
+                        text, on_sentence=_on_sentence
+                    )
+                return await self.backend.send_with_status(text)
+            finally:
+                sentence_queue.put_nowait(None)
+                first_chunk_ready.set()
+
+        llm_task = asyncio.create_task(_run_backend())
         if not barge_in:
             await self._stop_recording()
         await self._play_send_sound(wait=False)
+
+        # Wait until EITHER the 1st streamed clause arrives OR the backend finishes (e.g. L1 hit / error)
+        await first_chunk_ready.wait()
+
+        if streamed_any:
+            interrupted = await self._play_tts_stream(
+                sentence_queue, producer_task=llm_task
+            )
+            continue_conv = True
+            if not llm_task.done():
+                if interrupted:
+                    llm_task.cancel()
+                try:
+                    _resp, continue_conv = await llm_task
+                except (asyncio.CancelledError, Exception):
+                    continue_conv = True
+            else:
+                try:
+                    _resp, continue_conv = llm_task.result()
+                except (asyncio.CancelledError, Exception):
+                    continue_conv = True
+            if not interrupted:
+                await self._play_notify()
+            if not barge_in:
+                await self._start_recording()
+            logger.debug("Ready to listen", module=self.LOG_MODULE)
+            logger.debug(
+                f"HA continue_conversation={continue_conv}",
+                module=self.LOG_MODULE,
+            )
+            return "continue"
+
         response, continue_conv = await llm_task
         if response is None:
             await self._handle_empty_response()
@@ -357,7 +437,7 @@ class HAAssistConversationController:
                 await self._start_recording()
             return "continue"
 
-        # 5. TTS (with optional real-time hardware AEC barge-in) → Ready to listen.
+        # 5. Non-streamed reply (e.g. L1 local intent hit or XiaoAI TTS) → Play TTS.
         if (
             self.uses_xiaoai_asr()
             or self.backend.get_tts_speaker_for_session_key()
@@ -718,7 +798,18 @@ class HAAssistConversationController:
     # ---- TTS ----
 
     async def _play_tts(self, text: str) -> bool:
-        """Play text via TTS (with optional real-time hardware AEC barge-in).
+        """Play a single text utterance via TTS (with real-time hardware AEC barge-in)."""
+        q: asyncio.Queue[str | None] = asyncio.Queue()
+        q.put_nowait(text)
+        q.put_nowait(None)
+        return await self._play_tts_stream(q)
+
+    async def _play_tts_stream(
+        self,
+        sentence_queue: asyncio.Queue[str | None],
+        producer_task: asyncio.Task | None = None,
+    ) -> bool:
+        """Play a stream of sentences sequentially under one continuous barge-in session.
 
         Returns:
             True if playback was interrupted by user speech (barge-in),
@@ -823,28 +914,39 @@ class HAAssistConversationController:
             )
             monitor_thread.start()
 
+        last_played_text = ""
+
         async def _run_playback():
-            ok = await self.backend.play_response_with_tts(
-                text,
-                tts_speaker=self.backend.get_tts_speaker_for_session_key(),
-                playback_token=self._playback_token,
-            )
-            if not ok and not barge_in_state["triggered"]:
-                logger.warning(
-                    "TTS playback reported failure, retrying once",
-                    module=self.LOG_MODULE,
-                )
-                await asyncio.sleep(0.3)
+            nonlocal last_played_text
+            speaker_voice = self.backend.get_tts_speaker_for_session_key()
+            while True:
+                segment = await sentence_queue.get()
+                if segment is None:
+                    break
+                if barge_in_state["triggered"]:
+                    break
+                last_played_text = segment
                 ok = await self.backend.play_response_with_tts(
-                    text,
-                    tts_speaker=self.backend.get_tts_speaker_for_session_key(),
+                    segment,
+                    tts_speaker=speaker_voice,
                     playback_token=self._playback_token,
                 )
-            if not ok and not barge_in_state["triggered"]:
-                logger.error(
-                    "TTS playback failed after retry",
-                    module=self.LOG_MODULE,
-                )
+                if not ok and not barge_in_state["triggered"]:
+                    logger.warning(
+                        "TTS playback reported failure, retrying once",
+                        module=self.LOG_MODULE,
+                    )
+                    await asyncio.sleep(0.3)
+                    ok = await self.backend.play_response_with_tts(
+                        segment,
+                        tts_speaker=speaker_voice,
+                        playback_token=self._playback_token,
+                    )
+                if not ok and not barge_in_state["triggered"]:
+                    logger.error(
+                        "TTS playback failed after retry",
+                        module=self.LOG_MODULE,
+                    )
 
         tts_task = asyncio.create_task(_run_playback())
         barge_waiter = asyncio.create_task(barge_in_event.wait()) if barge_in else None
@@ -858,6 +960,8 @@ class HAAssistConversationController:
                     barge_in_state["triggered"] or barge_mode == "kws"
                 ):
                     barge_in_state["triggered"] = True
+                    if producer_task is not None and not producer_task.done():
+                        producer_task.cancel()
                     try:
                         await open_xiaoai_server.stop_playing()
                     except Exception:
@@ -890,8 +994,8 @@ class HAAssistConversationController:
                 module=self.LOG_MODULE,
             )
             speaker = get_speaker()
-            if speaker:
-                await speaker.play(text=text)
+            if speaker and last_played_text:
+                await speaker.play(text=last_played_text)
             return False
         finally:
             stop_monitor.set()

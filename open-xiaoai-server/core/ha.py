@@ -30,7 +30,7 @@ import asyncio
 import json
 import os
 import time
-from typing import Optional
+from typing import Any, Optional
 
 import aiohttp
 
@@ -483,18 +483,69 @@ class HAManager:
         return None
 
     @classmethod
-    async def _process_via_ocg(cls, text: str) -> tuple[Optional[str], bool]:
+    async def _process_via_ocg(
+        cls, text: str, on_sentence: Any = None
+    ) -> tuple[Optional[str], bool]:
         """L2 direct OpenCode Go (OCG) path via DMIT VPS relay or direct endpoint."""
+        import random
         from core.services.llm.ocg import OCGClient
 
-        reply = await OCGClient.chat(
-            text, session_key=cls._session_key or "default"
+        filler_enabled = os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() not in (
+            "0", "false", "no", "off"
         )
+        filler_task: Optional[asyncio.Task] = None
+
+        def _on_tool_start(tool_names: list[str]) -> None:
+            nonlocal filler_task
+            if not filler_enabled:
+                return
+            phrases = (
+                "嗯，我想想",
+                "唔，让我想一下",
+                "我想想哈",
+                "让我想想",
+            )
+            phrase = random.choice(phrases)
+
+            # In streaming mode, push the short filler onto the exact same FIFO
+            # sentence queue so it never collides with clause #1 and inherits
+            # full real-time WebRTC AEC3 barge-in!
+            if on_sentence is not None:
+                try:
+                    on_sentence(phrase)
+                except Exception:
+                    pass
+                return
+
+            if filler_task is not None:
+                return
+
+            async def _play_filler() -> None:
+                try:
+                    await cls.play_response_with_tts(phrase)
+                except Exception as exc:
+                    logger.debug(f"[HA] Thinking filler skipped: {exc}")
+
+            filler_task = asyncio.create_task(_play_filler())
+
+        reply = await OCGClient.chat(
+            text,
+            session_key=cls._session_key or "default",
+            on_tool_start=_on_tool_start if filler_enabled else None,
+            on_sentence=on_sentence,
+        )
+        if filler_task is not None and not filler_task.done():
+            try:
+                await asyncio.wait_for(filler_task, timeout=2.5)
+            except Exception:
+                pass
         cls.last_error_kind = OCGClient.last_error_kind
         return reply, True
 
     @classmethod
-    async def process(cls, text: str) -> tuple[Optional[str], bool]:
+    async def process(
+        cls, text: str, on_sentence: Any = None
+    ) -> tuple[Optional[str], bool]:
         """Route text through L1 (HA local intent) -> L2 (OCG direct or HA agent).
 
         Returns ``(reply_text, continue_conversation)``, or ``(None, False)`` on failure.
@@ -514,14 +565,14 @@ class HAManager:
 
         # Step 2: L2 direct OpenCode Go (OCG) mode — works even without HA token!
         if cls._l2_mode == "ocg_direct" and OCGClient.is_configured():
-            return await cls._process_via_ocg(text)
+            return await cls._process_via_ocg(text, on_sentence=on_sentence)
 
         if not cls._has_real_ha_token():
             if cls._fallback_to_ocg and OCGClient.is_configured():
                 logger.info(
                     "[HA] HA token not configured; routing directly to OpenCode Go (OCG)"
                 )
-                return await cls._process_via_ocg(text)
+                return await cls._process_via_ocg(text, on_sentence=on_sentence)
             logger.error("[HA] Long-lived access token is not configured")
             cls.last_error_kind = "request_failed"
             return None, False
@@ -644,12 +695,14 @@ class HAManager:
         return reply
 
     @classmethod
-    async def send_with_status(cls, text: str) -> tuple[Optional[str], bool]:
+    async def send_with_status(
+        cls, text: str, on_sentence: Any = None
+    ) -> tuple[Optional[str], bool]:
         """Send text to HA / OCG and return ``(reply_text, continue_conversation)``."""
         full_text = text
         if cls._rule_prompt and cls._l2_mode != "ocg_direct":
             full_text = text + "\n" + cls._rule_prompt
-        return await cls.process(full_text)
+        return await cls.process(full_text, on_sentence=on_sentence)
 
     @classmethod
     async def send_and_play_reply(

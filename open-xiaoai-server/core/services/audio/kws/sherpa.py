@@ -20,7 +20,7 @@ class _SherpaOnnx:
         self.keyword_spotter = sherpa_onnx.KeywordSpotter(
             provider="cpu",
             num_threads=1,
-            max_active_paths=8,
+            max_active_paths=16,
             keywords_score=keywords_score,
             keywords_threshold=keywords_threshold,
             num_trailing_blanks=0,

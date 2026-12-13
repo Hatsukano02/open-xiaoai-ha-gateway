@@ -348,6 +348,88 @@ class OCGAndRoutingIntegrationTest(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_sse_streaming_clause_splitter_and_tool_calls(self):
+        """Verify SSE streaming emits early first clause and supports streamed tool_calls."""
+        import json
+        from core.services.llm.ocg import ClauseSplitter
+
+        splitter = ClauseSplitter()
+        emitted = []
+        for tok in ["广州冬天", "不算太冷，", "龟背竹基本", "没啥大问题。", "少浇点水就行！"]:
+            emitted.extend(splitter.feed(tok))
+        emitted.extend(splitter.flush())
+        self.assertEqual(emitted[0], "广州冬天不算太冷，")
+        self.assertEqual("".join(emitted), "广州冬天不算太冷，龟背竹基本没啥大问题。少浇点水就行！")
+
+        async def _run():
+            call_num = 0
+
+            async def handle_stream(request: web.Request) -> web.StreamResponse:
+                nonlocal call_num
+                call_num += 1
+                body = await request.json()
+                self.assertTrue(body.get("stream"))
+                resp = web.StreamResponse(
+                    status=200, headers={"Content-Type": "text/event-stream"}
+                )
+                await resp.prepare(request)
+                if call_num == 1:
+                    chunks = [
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "id": "tc_s1", "type": "function", "function": {"name": "get_weather", "arguments": '{"loc'}}]}}]},
+                        {"choices": [{"delta": {"tool_calls": [{"index": 0, "function": {"arguments": 'ation":"广州天河"}'}}]}}]},
+                    ]
+                else:
+                    chunks = [
+                        {"choices": [{"delta": {"content": "今天挺暖和的，"}}]},
+                        {"choices": [{"delta": {"content": "二十二度多云。"}}]},
+                        {"choices": [{"delta": {"content": "出门穿件薄外套就行。"}}]},
+                    ]
+                for c in chunks:
+                    await resp.write(f"data: {json.dumps(c, ensure_ascii=False)}\n\n".encode("utf-8"))
+                await resp.write(b"data: [DONE]\n\n")
+                await resp.write_eof()
+                return resp
+
+            app = web.Application()
+            app.router.add_post("/ocg/v1/chat/completions", handle_stream)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+
+            streamed_clauses: list[str] = []
+            tool_started: list[list[str]] = []
+            try:
+                os.environ["OCG_BASE_URL"] = f"http://127.0.0.1:{port}/ocg/v1"
+                os.environ["OCG_API_KEY"] = "sk-test"
+                os.environ["OCG_TOOLS_ENABLED"] = "1"
+                os.environ["OCG_STREAM_ENABLED"] = "1"
+                OCGClient.reset_session()
+                with mock.patch(
+                    "core.services.llm.tools.execute_tool_call",
+                    new=mock.AsyncMock(return_value='{"temp_c":22}'),
+                ):
+                    reply = await OCGClient.chat(
+                        "今天冷不冷",
+                        session_key="test-sse",
+                        on_tool_start=lambda names: tool_started.append(names),
+                        on_sentence=streamed_clauses.append,
+                    )
+                self.assertEqual(reply, "今天挺暖和的，二十二度多云。出门穿件薄外套就行。")
+                self.assertEqual(tool_started, [["get_weather"]])
+                self.assertEqual(
+                    streamed_clauses,
+                    ["今天挺暖和的，", "二十二度多云。", "出门穿件薄外套就行。"],
+                )
+            finally:
+                os.environ.pop("OCG_TOOLS_ENABLED", None)
+                os.environ.pop("OCG_STREAM_ENABLED", None)
+                await OCGClient.close()
+                await runner.cleanup()
+
+        asyncio.run(_run())
+
 
 if __name__ == "__main__":
     unittest.main()

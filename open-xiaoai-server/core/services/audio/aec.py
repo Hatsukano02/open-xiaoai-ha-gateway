@@ -183,6 +183,61 @@ class SpeexEchoCanceller:
             pass
 
 
+class WebRtcAec3Canceller:
+    """Google WebRTC AEC3 (+ HPF + NS) backed by pure-Rust ``sonora`` PyO3 binding."""
+
+    def __init__(
+        self,
+        sample_rate: int = RATE,
+        frame_size: int = FRAME,
+        enable_ns: bool = True,
+        enable_hpf: bool = True,
+        ns_level: str = "moderate",
+        stream_delay_ms: int = 1,
+        ref_scale: float = 3.5,
+    ) -> None:
+        import open_xiaoai_server
+
+        if not hasattr(open_xiaoai_server, "WebRtcAec3"):
+            raise RuntimeError("open_xiaoai_server.WebRtcAec3 not available")
+        self.sample_rate = int(sample_rate)
+        self.frame_size = int(frame_size)
+        self.ref_scale = max(0.25, min(16.0, float(ref_scale)))
+        self._aec3 = open_xiaoai_server.WebRtcAec3(
+            sample_rate=self.sample_rate,
+            enable_ns=bool(enable_ns),
+            enable_hpf=bool(enable_hpf),
+            ns_level=str(ns_level),
+            stream_delay_ms=int(stream_delay_ms),
+        )
+
+    def process_block(
+        self, mic: np.ndarray, reference: np.ndarray
+    ) -> np.ndarray:
+        mic_c = np.ascontiguousarray(mic, dtype="<i2")
+        if abs(self.ref_scale - 1.0) > 1e-3:
+            ref_c = np.clip(
+                np.rint(reference.astype(np.float32) * self.ref_scale),
+                -32768,
+                32767,
+            ).astype("<i2")
+        else:
+            ref_c = np.ascontiguousarray(reference, dtype="<i2")
+        out_bytes = self._aec3.process_block(mic_c.tobytes(), ref_c.tobytes())
+        return np.frombuffer(out_bytes, dtype="<i2")
+
+    def process_frame(
+        self, mic: np.ndarray, reference: np.ndarray
+    ) -> np.ndarray:
+        return self.process_block(mic, reference)
+
+    def reset(self) -> None:
+        self._aec3.reset()
+
+    def close(self) -> None:
+        pass
+
+
 class AudioInputAECProcessor:
     """Thread-safe pre-GlobalStream AEC stage with residual frame buffering + AGC."""
 
@@ -198,6 +253,7 @@ class AudioInputAECProcessor:
         target_peak: float = 30000.0,
         mic_shift: int = 12,
         ref_shift: int = 16,
+        engine: str | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.sample_rate = int(sample_rate)
@@ -207,9 +263,13 @@ class AudioInputAECProcessor:
         self.target_peak = max(1000.0, min(32767.0, float(target_peak)))
         self.mic_shift = int(mic_shift)
         self.ref_shift = int(ref_shift)
+        self._requested_engine = (
+            (engine or os.environ.get("AEC_ENGINE", "aec3")).strip().lower() or "aec3"
+        )
+        self.engine_name: str = "none"
 
         self._mode = "mono"
-        self._echo: Optional[SpeexEchoCanceller] = None
+        self._echo: Optional[object] = None
         self._residual = bytearray()
         self.gain: float = self.max_gain
         self.frames_processed: int = 0
@@ -270,8 +330,40 @@ class AudioInputAECProcessor:
                 self._echo = None
 
             if next_mode == "mono":
+                self.engine_name = "none"
                 logger.info("[AEC] Disabled (mono passthrough mode)")
                 return
+
+            ns_level = os.environ.get("AEC3_NS_LEVEL", "moderate").strip().lower() or "moderate"
+            enable_ns = os.environ.get("AEC3_ENABLE_NS", "1").strip().lower() not in ("0", "false", "no", "off")
+            delay_ms = int(os.environ.get("AEC3_STREAM_DELAY_MS", "1") or "1")
+            ref_scale = float(os.environ.get("AEC3_REF_SCALE", "3.5") or "3.5")
+
+            if self._requested_engine in ("aec3", "webrtc", "webrtc_aec3", "auto"):
+                try:
+                    self._echo = WebRtcAec3Canceller(
+                        sample_rate=self.sample_rate,
+                        frame_size=self.frame_size,
+                        enable_ns=enable_ns,
+                        enable_hpf=True,
+                        ns_level=ns_level,
+                        stream_delay_ms=delay_ms,
+                        ref_scale=ref_scale,
+                    )
+                    self.engine_name = "webrtc_aec3"
+                    self.gain = self.max_gain
+                    self._fallback_warned = False
+                    logger.info(
+                        f"[AEC] Enabled WebRTC AEC3 (Rust sonora): mode={next_mode}, "
+                        f"rate={self.sample_rate}, frame={self.frame_size}, "
+                        f"ns={enable_ns}({ns_level}), delay={delay_ms}ms, "
+                        f"ref_scale={ref_scale}, max_gain={self.max_gain}"
+                    )
+                    return
+                except Exception as exc:
+                    logger.warning(
+                        f"[AEC] WebRTC AEC3 unavailable ({exc}); falling back to SpeexDSP"
+                    )
 
             try:
                 self._echo = SpeexEchoCanceller(
@@ -279,6 +371,7 @@ class AudioInputAECProcessor:
                     frame_size=self.frame_size,
                     filter_length=self.filter_length,
                 )
+                self.engine_name = "speexdsp"
                 self.gain = self.max_gain
                 self._fallback_warned = False
                 logger.info(
@@ -288,6 +381,7 @@ class AudioInputAECProcessor:
                 )
             except Exception as exc:
                 self._echo = None
+                self.engine_name = "none"
                 if not self._fallback_warned:
                     self._fallback_warned = True
                     logger.error(
@@ -349,15 +443,18 @@ class AudioInputAECProcessor:
                 # Degraded fallback: return extracted mic channel without crashing.
                 return np.ascontiguousarray(mic, dtype="<i2").tobytes()
 
-            cleaned = np.concatenate(
-                [
-                    self._echo.process_frame(
-                        mic[i : i + self.frame_size],
-                        reference[i : i + self.frame_size],
-                    )
-                    for i in range(0, len(mic), self.frame_size)
-                ]
-            ).astype(np.float32)
+            if hasattr(self._echo, "process_block"):
+                cleaned = self._echo.process_block(mic, reference).astype(np.float32)
+            else:
+                cleaned = np.concatenate(
+                    [
+                        self._echo.process_frame(
+                            mic[i : i + self.frame_size],
+                            reference[i : i + self.frame_size],
+                        )
+                        for i in range(0, len(mic), self.frame_size)
+                    ]
+                ).astype(np.float32)
 
             # Prevent AGC from boosting tiny residual speaker echo back up by
             # +24 dB during active TTS / AirPlay playback. On OH2P 1.62.41,

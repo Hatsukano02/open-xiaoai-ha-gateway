@@ -1,4 +1,5 @@
 import asyncio
+from collections import deque
 import os
 import threading
 import time
@@ -27,6 +28,9 @@ class _KWS:
         self.vad_silence_frames = 0  # 静音帧计数
         self.vad_min_silence_frames = 15  # 静默超过该帧数则判定为说完
         self.vad_start_time = time.time()
+        # 192ms (6 x 32ms) 预录环形缓冲：防止 Silero VAD 起音延迟切掉短唤醒词（如 2 字「辰辰」）首字声母
+        self.vad_preroll_frames = 6
+        self._preroll: deque[bytes] = deque(maxlen=self.vad_preroll_frames)
         
         # 设置帧大小为 512 以兼容 Silero VAD
         self.frame_size = 512
@@ -49,6 +53,11 @@ class _KWS:
         )
         min_silence_ms = kws_config.get("min_silence_duration", 480)
         self.vad_min_silence_frames = int(min_silence_ms / self.frame_duration_ms)
+        preroll_ms = kws_config.get("preroll_ms", 192)
+        new_preroll_frames = max(0, int(round(preroll_ms / self.frame_duration_ms)))
+        if new_preroll_frames != self.vad_preroll_frames:
+            self.vad_preroll_frames = new_preroll_frames
+            self._preroll = deque(self._preroll, maxlen=self.vad_preroll_frames)
 
         # Input gain is applied only inside the KWS pipeline (see
         # _apply_input_gain), so boosting the mic for far-field wake words
@@ -103,8 +112,10 @@ class _KWS:
 
     def pause(self):
         self.paused = True
+        self._preroll.clear()
 
     def resume(self):
+        self._preroll.clear()
         self.paused = False
 
     def _detection_loop(self):
@@ -130,15 +141,24 @@ class _KWS:
             
             if is_speech:
                 # 检测到语音，立即激活
+                result = None
                 if not self.vad_active:
                     self.vad_active = True
                     self.vad_start_time = time.time()
                     logger.debug("检测到语音，开始 KWS 检测", module="KWS")
+                    # 先补送 192ms 预录音频，保留短唤醒词首字清辅音/起音
+                    while self._preroll:
+                        pf = self._preroll.popleft()
+                        result = SherpaOnnx.kws(pf)
+                        if result:
+                            self._preroll.clear()
+                            break
                 
                 self.vad_silence_frames = 0
                 
                 # 只在有语音时才进行 KWS 检测
-                result = SherpaOnnx.kws(frames)
+                if not result:
+                    result = SherpaOnnx.kws(frames)
                 if result:
                     logger.wakeup(result, module="KWS")
                     self.paused = True
@@ -146,6 +166,7 @@ class _KWS:
                     # 唤醒后重置状态
                     self.vad_active = False
                     self.vad_silence_frames = 0
+                    self._preroll.clear()
                     
             else:
                 # 静音处理
@@ -162,6 +183,7 @@ class _KWS:
                             self.on_message(result)
                             self.vad_active = False
                             self.vad_silence_frames = 0
+                            self._preroll.clear()
                     else:
                         # 静音超过阈值，停止处理
                         duration_ms = self.vad_silence_frames * self.frame_duration_ms
@@ -179,6 +201,10 @@ class _KWS:
                         # preventing leftover audio from the previous utterance
                         # from combining with the next one.
                         SherpaOnnx.reset()
+                        if self.vad_preroll_frames > 0:
+                            self._preroll.append(frames)
+                elif self.vad_preroll_frames > 0:
+                    self._preroll.append(frames)
 
     def on_message(self, text: str):
         loop = get_app().loop if get_app() else get_xiaoai().async_loop

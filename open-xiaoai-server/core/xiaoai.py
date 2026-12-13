@@ -339,9 +339,37 @@ class XiaoAI:
         open_xiaoai_server.register_fn("on_input_data", cls.on_input_data)
         open_xiaoai_server.register_fn("on_event", cls.__on_event)
         cls.__init_background_event_loop()
+        cls.__start_calendar_sync_loop()
         logger.info("[XiaoAI] 启动小爱音箱服务...")
         print(ASCII_BANNER)
         await open_xiaoai_server.start_server()
+
+    @classmethod
+    def __start_calendar_sync_loop(cls):
+        async def _sync_worker():
+            try:
+                from core.services.llm.calendar import get_calendar_manager
+                import aiohttp
+                import os
+
+                mgr = get_calendar_manager()
+                if not mgr.configured:
+                    return
+                poll_interval = max(
+                    60, int(os.getenv("CALDAV_POLL_INTERVAL_SECONDS", "1800") or 1800)
+                )
+                async with aiohttp.ClientSession() as session:
+                    while True:
+                        try:
+                            await mgr.sync_all(session, force=False)
+                        except Exception as exc:
+                            logger.warning(f"[Calendar] Background sync error: {exc}")
+                        await asyncio.sleep(poll_interval)
+            except Exception as exc:
+                logger.debug(f"[Calendar] Background sync loop stopped: {exc}")
+
+        if cls.async_loop is not None:
+            asyncio.run_coroutine_threadsafe(_sync_worker(), cls.async_loop)
 
     @classmethod
     def stop_conversation(cls):

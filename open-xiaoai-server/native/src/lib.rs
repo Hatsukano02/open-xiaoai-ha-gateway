@@ -8,6 +8,7 @@ use server::AppServer;
 use std::env;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod aec3;
 pub mod macros;
 pub mod python;
 pub mod server;
@@ -200,6 +201,7 @@ fn open_xiaoai_server(_py: Python, m: Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(start_playing, &m)?)?;
     m.add_function(wrap_pyfunction!(stop_recording, &m)?)?;
     m.add_function(wrap_pyfunction!(start_recording, &m)?)?;
+    crate::aec3::init_module(&m)?;
     crate::python::init_module(&m)?;
     crate::tts::init_module(&m)?;
     Ok(())

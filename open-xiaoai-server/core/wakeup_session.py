@@ -37,8 +37,9 @@ class WakeupSessionManager:
         from core.xiaoai import XiaoAI
         return XiaoAI.async_loop
 
-    async def _stop_device_playback(self):
-        """Stop all audio playback on the device and restart recording."""
+    async def _stop_device_playback(self, *, restart_recording: bool = True):
+        """Stop all audio playback on the device and optionally restart recording."""
+        aec_enabled = bool(self.config.get_app_config("audio_input.aec.enabled", False))
         speaker = get_speaker()
         if speaker:
             await speaker.stop_device_audio()
@@ -51,8 +52,9 @@ class WakeupSessionManager:
                     logger.debug(
                         f"[Wakeup] Extra stop command failed: {type(exc).__name__}: {exc}"
                     )
-            import open_xiaoai_server
-            await open_xiaoai_server.start_recording()
+            if restart_recording and not aec_enabled:
+                import open_xiaoai_server
+                await open_xiaoai_server.start_recording()
             return
 
         import open_xiaoai_server
@@ -70,7 +72,8 @@ class WakeupSessionManager:
                 logger.debug(
                     f"[Wakeup] Extra stop command failed: {type(exc).__name__}: {exc}"
                 )
-        await open_xiaoai_server.start_recording()
+        if restart_recording and not aec_enabled:
+            await open_xiaoai_server.start_recording()
 
     def on_interrupt(self):
         """User said the XiaoAI wake word: interrupt active sessions."""
@@ -291,19 +294,27 @@ class WakeupSessionManager:
 
         if oneshot_text:
             should_wakeup = "ha"
+            await self.reset_all_sessions()
         else:
+            # Stop any lingering prior playback BEFORE before_wakeup plays its reply,
+            # so reset_all_sessions() never kills the freshly played wakeup reply
+            # (nor kills & restarts arecord right as the user begins speaking!).
+            if source == "kws" and not ha_conversation_active:
+                from core.xiaoai import XiaoAI
+
+                XiaoAI.stop_conversation()
             should_wakeup = await before_wakeup(
                 get_speaker(),
                 text,
                 source,
                 get_app(),
             )
+            if should_wakeup is not None and source != "kws":
+                await self.reset_all_sessions()
 
         if kws and should_wakeup != "ha":
             kws.resume()
         logger.info(f"[Wakeup] before_wakeup returned: {should_wakeup}")
-        if should_wakeup is not None:
-            await self.reset_all_sessions()
 
         if should_wakeup == "ha":
             await self._start_ha_conversation(initial_text=oneshot_text)

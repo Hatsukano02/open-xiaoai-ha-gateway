@@ -162,6 +162,99 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "检索本地历史对话记录与长期记忆（毫秒级 SQLite FTS5 检索）。仅当用户提起过去聊过的事、旧习惯、之前提到的人/物/地点或需要回忆历史细节时调用；平时日常闲聊无需调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "简洁核心的中文或英文回忆关键词，如 键盘、出差、感冒、猫",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "返回条数上限（默认 5）",
+                    },
+                },
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "calendar_control",
+            "description": "查询与管理个人日历日程（覆盖企业微信工作会议 + Apple iCloud「个人」「工作」「大麦」「携程」等全部日历，自动同步到 Mac 与 iPhone）。注意：1) 查「上次/之前/最近做过什么」（如绿植浇水、泡水、某次活动）时，优先传 start_date 为30天前、end_date 为今天且不传或用最宽泛的 query（避免漏掉「泡水」等不同措辞），或直接只传 query 不传 start_date（会自动搜前后 90 天并保留最新 40 条）；2) 企业微信日历严格只读；3) Apple iCloud 日历支持新增、修改、删除，默认写入「个人」日历。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "list_events",
+                            "list_calendars",
+                            "create_event",
+                            "update_event",
+                            "delete_event",
+                        ],
+                        "description": "list_events=查询指定日期范围的日程；list_calendars=查看已接入日历列表；create_event=在 iCloud 新增日程；update_event=修改 iCloud 已有日程；delete_event=删除 iCloud 已有日程",
+                    },
+                    "start_date": {
+                        "type": "string",
+                        "description": "list_events 开始日期，如 today、tomorrow、2026-12-01；按 query 查历史或过去记录时请留空（自动搜前后90天）或传过去日期",
+                    },
+                    "end_date": {
+                        "type": "string",
+                        "description": "list_events 结束日期（可选，默认与 start_date 同一天），如 2026-12-20",
+                    },
+                    "calendar_name": {
+                        "type": "string",
+                        "description": "可选日历名过滤或写入目标，如 个人、工作、大麦、企微（create_event 默认写 个人）",
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "按关键词搜索日程（list_events 过滤，或 update_event / delete_event 定位目标日程）",
+                    },
+                    "uid": {
+                        "type": "string",
+                        "description": "精确日程 UID（来自 list_events 返回值，update_event / delete_event 优先传入）",
+                    },
+                    "date": {
+                        "type": "string",
+                        "description": "update_event / delete_event 辅助定位原日程日期，如 2026-12-15",
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "create_event 的日程标题，或 update_event 的新标题",
+                    },
+                    "start_time": {
+                        "type": "string",
+                        "description": "create_event 开始时间或 update_event 新开始时间，格式 YYYY-MM-DD HH:MM（全天日程可传 YYYY-MM-DD）",
+                    },
+                    "end_time": {
+                        "type": "string",
+                        "description": "可选结束时间 YYYY-MM-DD HH:MM（create_event 不传默认 1 小时）",
+                    },
+                    "all_day": {
+                        "type": "boolean",
+                        "description": "是否全天日程（create_event 可选）",
+                    },
+                    "location": {
+                        "type": "string",
+                        "description": "可选地点",
+                    },
+                    "description": {
+                        "type": "string",
+                        "description": "可选备注",
+                    },
+                },
+                "required": ["action"],
+            },
+        },
+    },
 ]
 
 
@@ -405,6 +498,129 @@ async def _run_speaker_control(args: dict[str, Any]) -> str:
         return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
 
+_HA_DIR_CACHE: dict[str, Any] = {
+    "text": "",
+    "kelvin_bounds": {},
+    "ts": 0.0,
+}
+
+
+async def _fetch_clean_ha_entities(
+    session: aiohttp.ClientSession,
+) -> tuple[list[str], list[str], dict[str, tuple[int, int]]]:
+    """Fetch clean area-labeled HA devices (full state lines + compact static directory + kelvin bounds)."""
+    from core.ha import HAManager
+
+    headers = {
+        "Authorization": f"Bearer {HAManager._token}",
+        "Content-Type": "application/json",
+    }
+    tpl = (
+        "{% for s in states if s.domain in ['light','switch','climate','fan','cover','sensor'] %}"
+        "{{ area_name(s.entity_id) or '其他' }}||{{ s.name }}||{{ s.entity_id }}||{{ s.state }}"
+        "||{{ s.attributes.get('device_class','') }}||{{ s.attributes.get('unit_of_measurement','') }}"
+        "||{{ s.attributes.get('temperature','') }}"
+        "||{{ s.attributes.get('min_color_temp_kelvin','') }}"
+        "||{{ s.attributes.get('max_color_temp_kelvin','') }}"
+        "||{{ s.attributes.get('min_temp','') }}"
+        "||{{ s.attributes.get('max_temp','') }}\n"
+        "{% endfor %}"
+    )
+    timeout = aiohttp.ClientTimeout(total=5)
+    async with session.post(
+        f"{HAManager._base_url}/api/template",
+        json={"template": tpl},
+        headers=headers,
+        timeout=timeout,
+    ) as resp:
+        if resp.status != 200:
+            raise RuntimeError(f"HA HTTP {resp.status}")
+        raw_lines = (await resp.text()).splitlines()
+
+    noisy_eids = (
+        "indicator_light",
+        "physical_controls_locked",
+        "flex_switch",
+        "power_on_state",
+        "turn_on_state",
+        "custom_sleep_aid",
+        "custom_weak_up",
+        "sleep_mode",
+        "no_disturb",
+        "_oh2p_mute",
+        "delay_on",
+        "delay_off",
+        "_mode_p_",
+        "_status_p_",
+        "_period_p_",
+    )
+    parsed: list[tuple[str, str, str, str, str, str, str, str, str, str, str]] = []
+    light_prefixes: set[str] = set()
+    for line in raw_lines:
+        parts = line.split("||")
+        if len(parts) < 11:
+            continue
+        row = tuple(p.strip() for p in parts[:11])
+        area, name, eid, state, dc, unit, set_temp, min_k, max_k, min_t, max_t = row
+        if not eid or " * " in name or any(nf in eid for nf in noisy_eids):
+            continue
+        if eid.startswith("sensor."):
+            if dc not in ("temperature", "humidity") or "开关次数" in name:
+                continue
+        if eid.startswith("light."):
+            base_name = name.split()[0] if name else ""
+            if base_name:
+                light_prefixes.add(base_name)
+        parsed.append(row)
+
+    state_lines: list[str] = []
+    dir_lines: list[str] = []
+    kelvin_bounds: dict[str, tuple[int, int]] = {}
+    for area, name, eid, state, dc, unit, set_temp, min_k, max_k, min_t, max_t in parsed:
+        # Skip hidden underlying smart-plug switch if wrapped as a light.* entity
+        if eid.startswith("switch.") and eid.endswith("_on_p_2_1"):
+            base_name = name.split()[0] if name else ""
+            if base_name in light_prefixes:
+                continue
+        cap_parts: list[str] = []
+        if eid.startswith("light.") and min_k.isdigit() and max_k.isdigit():
+            kelvin_bounds[eid] = (int(min_k), int(max_k))
+            cap_parts.append(f"色温{min_k}-{max_k}K")
+        if eid.startswith("climate.") and min_t and max_t:
+            cap_parts.append(f"温度{min_t}-{max_t}°C")
+        cap_str = f" [{'/'.join(cap_parts)}]" if cap_parts else ""
+        extra = f" (设定{set_temp}°C)" if eid.startswith("climate.") and set_temp else ""
+        state_lines.append(f"[{area}] {name} ({eid}){cap_str}: {state}{unit}{extra}")
+        if not eid.startswith("sensor."):
+            dir_lines.append(f"[{area}] {name}: {eid}{cap_str}")
+        if len(state_lines) >= 35:
+            break
+
+    _HA_DIR_CACHE["text"] = "\n".join(dir_lines)
+    _HA_DIR_CACHE["kelvin_bounds"] = kelvin_bounds
+    _HA_DIR_CACHE["ts"] = time.monotonic()
+    return state_lines, dir_lines, kelvin_bounds
+
+
+async def get_cached_home_directory(
+    session: aiohttp.ClientSession, *, ttl_seconds: float = 300.0
+) -> str:
+    """Return cached compact HA controllable-device directory (0ms when warm)."""
+    from core.ha import HAManager
+
+    if not HAManager._has_real_ha_token():
+        return ""
+    now = time.monotonic()
+    if _HA_DIR_CACHE["text"] and (now - _HA_DIR_CACHE["ts"]) < ttl_seconds:
+        return str(_HA_DIR_CACHE["text"])
+    try:
+        _, _, _ = await _fetch_clean_ha_entities(session)
+        return str(_HA_DIR_CACHE["text"])
+    except Exception as exc:
+        logger.debug(f"[Tools] Failed to refresh HA home directory: {exc}")
+        return str(_HA_DIR_CACHE["text"])
+
+
 async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]) -> str:
     from core.ha import HAManager
 
@@ -419,61 +635,8 @@ async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]
         "Content-Type": "application/json",
     }
     if action == "get_states":
-        # Use HA template API so every entity includes its Area (客厅 / 卧室)
-        # and filter out internal Xiaomi plug/light sub-setting switches.
-        tpl = (
-            "{% for s in states if s.domain in ['light','switch','climate','fan','cover','sensor'] %}"
-            "{{ area_name(s.entity_id) or '其他' }}||{{ s.name }}||{{ s.entity_id }}||{{ s.state }}"
-            "||{{ s.attributes.get('device_class','') }}||{{ s.attributes.get('unit_of_measurement','') }}"
-            "||{{ s.attributes.get('temperature','') }}\n"
-            "{% endfor %}"
-        )
         try:
-            timeout = aiohttp.ClientTimeout(total=5)
-            async with session.post(
-                f"{HAManager._base_url}/api/template",
-                json={"template": tpl},
-                headers=headers,
-                timeout=timeout,
-            ) as resp:
-                if resp.status != 200:
-                    return json.dumps({"ok": False, "error": f"HA HTTP {resp.status}"}, ensure_ascii=False)
-                raw_lines = (await resp.text()).splitlines()
-            summary = []
-            noisy_eids = (
-                "indicator_light",
-                "physical_controls_locked",
-                "flex_switch",
-                "power_on_state",
-                "turn_on_state",
-                "custom_sleep_aid",
-                "custom_weak_up",
-                "sleep_mode",
-                "no_disturb",
-                "_oh2p_mute",
-                "delay_on",
-                "delay_off",
-                "_mode_p_",
-                "_status_p_",
-                "_period_p_",
-            )
-            for line in raw_lines:
-                parts = line.split("||")
-                if len(parts) < 7:
-                    continue
-                area, name, eid, state, dc, unit, set_temp = [p.strip() for p in parts[:7]]
-                if not eid:
-                    continue
-                # Skip Xiaomi advanced sub-settings marked with '*' or noisy suffix
-                if " * " in name or any(nf in eid for nf in noisy_eids):
-                    continue
-                if eid.startswith("sensor."):
-                    if dc not in ("temperature", "humidity") or "开关次数" in name:
-                        continue
-                extra = f" (设定{set_temp}°C)" if eid.startswith("climate.") and set_temp else ""
-                summary.append(f"[{area}] {name} ({eid}): {state}{unit}{extra}")
-                if len(summary) >= 35:
-                    break
+            summary, _, _ = await _fetch_clean_ha_entities(session)
             logger.info(f"[Tools] home_control(get_states) -> {len(summary)} clean entities")
             return json.dumps({"ok": True, "devices": summary}, ensure_ascii=False)
         except Exception as exc:
@@ -573,14 +736,43 @@ async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]
         if not domain or not service or not target_ids:
             return json.dumps({"ok": False, "error": "call_service 缺少 domain/service/entity_id"}, ensure_ascii=False)
         payload = dict(args.get("service_data") or {})
+        if domain == "light" and service == "turn_on":
+            # Normalize deprecated kelvin/mireds and clamp color_temp_kelvin into device bounds
+            if "kelvin" in payload and "color_temp_kelvin" not in payload:
+                payload["color_temp_kelvin"] = payload.pop("kelvin")
+            if "color_temp" in payload and "color_temp_kelvin" not in payload:
+                try:
+                    mired = float(payload.pop("color_temp"))
+                    if mired > 0:
+                        payload["color_temp_kelvin"] = int(round(1_000_000.0 / mired))
+                except (TypeError, ValueError):
+                    pass
+            if "color_temp_kelvin" in payload:
+                try:
+                    req_k = int(round(float(payload["color_temp_kelvin"])))
+                    bounds = (_HA_DIR_CACHE.get("kelvin_bounds") or {}).get(
+                        target_ids[0], (2700, 6500)
+                    )
+                    payload["color_temp_kelvin"] = max(bounds[0], min(bounds[1], req_k))
+                except (TypeError, ValueError):
+                    pass
+            if "brightness_pct" in payload:
+                try:
+                    payload["brightness_pct"] = max(1, min(100, int(round(float(payload["brightness_pct"])))))
+                except (TypeError, ValueError):
+                    pass
         payload["entity_id"] = target_ids if len(target_ids) > 1 else target_ids[0]
         url = f"{HAManager._base_url}/api/services/{domain}/{service}"
         try:
             timeout = aiohttp.ClientTimeout(total=8)
             async with session.post(url, json=payload, headers=headers, timeout=timeout) as resp:
                 ok = 200 <= resp.status < 300
+                err_body = "" if ok else (await resp.text())[:200]
                 logger.info(f"[Tools] home_control(call_service {domain}.{service} {target_ids}) -> HTTP {resp.status}")
-                return json.dumps({"ok": ok, "status": resp.status, "entity_ids": target_ids}, ensure_ascii=False)
+                res_obj: dict[str, Any] = {"ok": ok, "status": resp.status, "entity_ids": target_ids}
+                if err_body:
+                    res_obj["error"] = err_body
+                return json.dumps(res_obj, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
@@ -618,4 +810,82 @@ async def execute_tool_call(
         return await _run_speaker_control(args)
     if name == "home_control":
         return await _run_home_control(session, args)
+    if name == "recall_memory":
+        from core.services.llm.memory import get_memory_store
+
+        q = str(args.get("query") or "").strip()
+        try:
+            lim = int(args.get("limit") or 5)
+        except (TypeError, ValueError):
+            lim = 5
+        res = await asyncio.to_thread(get_memory_store().recall, q, lim)
+        logger.info(
+            f"[Tools] recall_memory({q[:24]}) -> hot={len(res.get('hot_memory', []))}, "
+            f"history={len(res.get('past_conversations', []))}"
+        )
+        return json.dumps(res, ensure_ascii=False)
+    if name == "manage_memory":
+        from core.services.llm.memory import get_memory_store
+
+        store = get_memory_store()
+        act = str(args.get("action") or "").strip().lower()
+        content = str(args.get("content") or "").strip()
+        old_text = str(args.get("old_text") or "").strip()
+        if act == "add":
+            res = await asyncio.to_thread(store.add_fact, content)
+        elif act == "replace":
+            res = await asyncio.to_thread(store.replace_fact, old_text, content)
+        elif act == "remove":
+            res = await asyncio.to_thread(store.remove_fact, old_text)
+        else:
+            res = {"ok": False, "error": f"不支持的记忆动作：{act}"}
+        return json.dumps(res, ensure_ascii=False)
+    if name == "calendar_control":
+        from core.services.llm.calendar import get_calendar_manager
+
+        mgr = get_calendar_manager()
+        act = str(args.get("action") or "").strip().lower()
+        if act == "list_calendars":
+            res = await mgr.list_calendars(session)
+        elif act == "list_events":
+            res = await mgr.list_events(
+                session,
+                start_date=str(args.get("start_date") or ""),
+                end_date=str(args.get("end_date") or ""),
+                calendar_name=str(args.get("calendar_name") or ""),
+                query=str(args.get("query") or ""),
+            )
+        elif act == "create_event":
+            res = await mgr.create_event(
+                session,
+                summary=str(args.get("summary") or ""),
+                start_time=str(args.get("start_time") or ""),
+                end_time=str(args.get("end_time") or ""),
+                all_day=bool(args.get("all_day") or False),
+                calendar_name=str(args.get("calendar_name") or ""),
+                location=str(args.get("location") or ""),
+                description=str(args.get("description") or ""),
+            )
+        elif act == "update_event":
+            res = await mgr.update_event(
+                session,
+                uid=str(args.get("uid") or ""),
+                query=str(args.get("query") or ""),
+                date_str=str(args.get("date") or ""),
+                new_summary=str(args.get("summary") or ""),
+                new_start=str(args.get("start_time") or ""),
+                new_end=str(args.get("end_time") or ""),
+                new_location=str(args.get("location") or ""),
+                new_description=str(args.get("description") or ""),
+            )
+        elif act == "delete_event":
+            res = await mgr.delete_event(
+                session,
+                uid=str(args.get("uid") or ""),
+                query=str(args.get("query") or ""),
+                date_str=str(args.get("date") or ""),
+            )
+        else:
+            res = {"ok": False, "error": f"不支持的日历动作：{act}"}
+        return json.dumps(res, ensure_ascii=False)
     return json.dumps({"error": f"未知工具：{name}"}, ensure_ascii=False)
