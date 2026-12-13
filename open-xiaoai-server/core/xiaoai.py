@@ -5,11 +5,15 @@ import time
 import open_xiaoai_server
 
 from core.ref import get_speaker, set_xiaoai
+from core.services.audio.aec import (
+    AudioInputAECProcessor,
+    resolve_aec_mode_from_env_or_config,
+)
 from core.services.audio.stream import GlobalStream
 from core.services.speaker import SpeakerManager
 from core.wakeup_session import EventManager
 from core.xiaoai_conversation import XiaoAIConversationController
-from core.utils.base import json_decode
+from core.utils.base import json_decode, json_encode
 from core.utils.config import ConfigManager
 from core.utils.logger import logger
 
@@ -24,6 +28,7 @@ ASCII_BANNER = """
 
 class XiaoAI:
     speaker = SpeakerManager()
+    aec = AudioInputAECProcessor(mode="mono")
     async_loop: asyncio.AbstractEventLoop = None
     config_manager = ConfigManager.instance()
     conversation = XiaoAIConversationController()
@@ -39,6 +44,14 @@ class XiaoAI:
         """从配置中心同步运行时参数。"""
         cls.conversation.apply_runtime_config(
             cls.config_manager.get_app_config("xiaoai", {})
+        )
+        mode, filter_length, max_gain = resolve_aec_mode_from_env_or_config(
+            cls.config_manager
+        )
+        cls.aec.configure(
+            mode=mode,
+            filter_length=filter_length,
+            max_gain=max_gain,
         )
         wakeup_keywords = cls.config_manager.get_app_config("wakeup.keywords", [])
         cls._external_wakeup_keywords = {
@@ -99,10 +112,11 @@ class XiaoAI:
 
     @classmethod
     def on_input_data(cls, data: bytes):
-        # Feed raw mic audio to all readers (VAD/ASR and KWS).
-        # Input gain is applied inside the KWS pipeline only, so the
-        # conversation VAD + ASR always see clean, unclipped audio.
-        GlobalStream.input(data)
+        # Run hardware-reference SpeexDSP AEC (when OH2P 2ch/4ch mode is active)
+        # before distributing clean mono 16kHz PCM to KWS and VAD/ASR readers.
+        cleaned = cls.aec.process(data)
+        if cleaned:
+            GlobalStream.input(cleaned)
 
     @classmethod
     def on_output_data(cls, data: bytes):
@@ -117,6 +131,16 @@ class XiaoAI:
     @classmethod
     async def run_shell(cls, script: str, timeout: float = 10 * 1000):
         return await open_xiaoai_server.run_shell(script, timeout)
+
+    @classmethod
+    async def call_remote(
+        cls,
+        command: str,
+        payload: object = None,
+        timeout: float = 5 * 1000,
+    ):
+        payload_json = json_encode(payload) if payload is not None else None
+        return await open_xiaoai_server.call_remote(command, payload_json, timeout)
 
     @classmethod
     async def on_event(cls, event: str):

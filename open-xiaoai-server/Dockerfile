@@ -87,9 +87,9 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|security.debian.org|${APT_MIRROR}|g" \
         /etc/apt/sources.list.d/debian.sources 2>/dev/null || true
 
-# 运行时依赖：onnxruntime / sherpa-onnx 需要的基础库
+# 运行时依赖：onnxruntime / sherpa-onnx + SpeexDSP 硬件参考音 AEC
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libzstd1 ca-certificates libgomp1 \
+    libzstd1 ca-certificates libgomp1 libspeexdsp1 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=builder /app/open-xiaoai-server/.venv /app/open-xiaoai-server/.venv

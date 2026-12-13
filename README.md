@@ -19,6 +19,10 @@
 - 🗣️ 按 agent 指定 TTS 音色（小爱原生 / 豆包多音色）
 - 🏠 通过 HA Assist 自然语言控制家中智能设备
 - 🐳 Docker 部署 + HAOS add-on（可选）
+- 🔇 **OH2P 硬件参考音 SpeexDSP AEC（Fork 增强）**：支持 `AUDIO_INPUT_AEC_MODE=oh2p_2ch` / `oh2p_raw_4ch` / `mono`，通过 `libspeexdsp.so.1`（`RATE=16000, FRAME=160, filter=3200`）+ 快衰减慢恢复 AGC 消除音箱 TTS 与 AirPlay 2 播歌回声（模拟实测 ERLE 25+ dB）
+- 🎵 **AirPlay 2 协同闪避（Fork 增强）**：唤醒瞬间通过结构化 RPC `airplay_duck` 压低 `airplay_vol` 并在会话结束 `finally` 保证 `airplay_restore`
+- 🧭 **L0 / L1 / L2 分层路由 + OpenCode Go (OCG)（Fork 增强）**：L0 `<10ms` 本体控制 → L1 HA 本地意图（`conversation.home_assistant`）→ L2 OpenCode Go（支持 `OCG_BASE_URL` 在 DMIT VPS 转发与直连间一键切换，携带 `X-Relay-Token`、自定义 `User-Agent` 与稳定 `x-opencode-session`）
+- ⚡ **豆包 TTS 本地磁盘 LRU 缓存（Fork 增强）**：高频短回执 0ms 零费用本地直播（Rust `play_pcm` + 原子写盘），彻底断网仍保留豆包音色
 
 ## 📦 仓库结构
 

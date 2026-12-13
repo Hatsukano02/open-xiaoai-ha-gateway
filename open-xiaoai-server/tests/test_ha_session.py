@@ -44,6 +44,9 @@ class HAConversationStateTest(unittest.TestCase):
                 "_conversation_id",
                 "_conversation_idle_seconds",
                 "_conversation_agents",
+                "_prefer_local_intents",
+                "_l2_mode",
+                "_fallback_to_ocg",
                 "last_error_kind",
             )
         }
@@ -59,6 +62,9 @@ class HAConversationStateTest(unittest.TestCase):
             "conversation.default",
             "conversation.routed",
         ]
+        HAManager._prefer_local_intents = False
+        HAManager._l2_mode = "ha_agent"
+        HAManager._fallback_to_ocg = False
         HAManager._conversation_ids = {}
         HAManager._invalid_agent_ids = set()
         HAManager.last_error_kind = None

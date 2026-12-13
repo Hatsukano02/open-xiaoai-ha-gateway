@@ -64,6 +64,12 @@ class HAManager:
 
     # Routing / conversation state
     _session_key = ""  # 当前会话的 agent id（= _agent_id）
+    # L1 本地意图优先（先尝试 HA 内置 conversation.home_assistant，未命中再走 L2）
+    _prefer_local_intents = False
+    _local_agent_id = "conversation.home_assistant"
+    # L2 路由模式："ha_agent"（走 HA conversation agent）| "ocg_direct"（直连 OCG / DMIT VPS 转发）
+    _l2_mode = "ha_agent"
+    _fallback_to_ocg = False
     # agent_id -> (HA conversation_id, 最近一次使用时间)
     #
     # 多轮上下文按 agent 跨唤醒保留：以前每次唤醒都会清空，导致用户重新唤醒
@@ -86,10 +92,11 @@ class HAManager:
     # Prompt appended to every message sent to HA
     _rule_prompt = ""
 
-    # TTS
+    # TTS & LRU disk cache
     XIAOAI_TTS_SPEAKER = "xiaoai"
     _tts_speaker: Optional[str] = None
     _session_tts_speakers: dict[str, str] = {}
+    _tts_cache = None
 
     # aiohttp session (created lazily on the app event loop)
     _session: Optional[aiohttp.ClientSession] = None
@@ -102,8 +109,40 @@ class HAManager:
         cls._initialized = True
 
     @classmethod
+    def _has_real_ha_token(cls) -> bool:
+        tok = (cls._token or "").strip()
+        return bool(tok) and not tok.startswith("YOUR_") and not tok.startswith("replace-with-")
+
+    @classmethod
+    def _get_tts_cache(cls):
+        from core.services.tts.cache import TTSCache
+
+        cache_cfg = ConfigManager.instance().get_app_config("tts.cache", {}) or {}
+        cache_enabled = bool(cache_cfg.get("enabled", True))
+        cache_dir = (
+            os.environ.get("TTS_CACHE_DIR", "").strip()
+            or str(cache_cfg.get("dir") or "./tts_cache")
+        )
+        max_chars = int(cache_cfg.get("max_chars", 48))
+        max_bytes = int(cache_cfg.get("max_bytes", 64 * 1024 * 1024))
+        if (
+            cls._tts_cache is None
+            or str(cls._tts_cache.cache_dir) != cache_dir
+            or cls._tts_cache.enabled != cache_enabled
+            or cls._tts_cache.max_chars != max_chars
+            or cls._tts_cache.max_bytes != max_bytes
+        ):
+            cls._tts_cache = TTSCache(
+                cache_dir=cache_dir,
+                enabled=cache_enabled,
+                max_chars=max_chars,
+                max_bytes=max_bytes,
+            )
+        return cls._tts_cache
+
+    @classmethod
     def reload_from_config(cls, enabled: bool | None = None):
-        """Refresh HA configuration from config.py."""
+        """Refresh HA / L1 / L2 OCG / TTS configuration from config.py and env."""
         config_manager = ConfigManager.instance()
         if not cls._reload_listener_registered:
             config_manager.add_reload_listener(
@@ -121,8 +160,10 @@ class HAManager:
             env_enabled = os.environ.get("HA_ENABLE", "1")
             cls._enabled = env_enabled.strip().lower() in ("1", "true", "yes", "on")
 
-        cls._base_url = (config.get("base_url") or cls._base_url).rstrip("/")
-        cls._token = config.get("token", "")
+        env_base_url = os.environ.get("HA_BASE_URL", "").strip()
+        cls._base_url = (env_base_url or config.get("base_url") or cls._base_url).rstrip("/")
+        env_token = os.environ.get("HA_TOKEN", "").strip()
+        cls._token = env_token or str(config.get("token", "") or "")
         previous_default_agent = cls._default_agent_id
         cls._default_agent_id = str(config.get("agent_id", "") or "").strip()
         cls._conversation_id = config.get("conversation_id", "")
@@ -131,7 +172,31 @@ class HAManager:
         cls._input_mode = str(config.get("input_mode", "local_asr")).strip().lower()
         cls._exit_keywords = config.get("exit_keywords", ["退出", "停止", "再见"])
         cls._rule_prompt = str(config.get("rule_prompt", "") or "")
-        cls._tts_speaker = config.get("tts_speaker")
+
+        # L1 local-intent fast path & L2 routing mode (OCG direct vs HA agent)
+        env_prefer_local = os.environ.get("HA_PREFER_LOCAL_INTENTS", "").strip().lower()
+        if env_prefer_local in ("1", "true", "yes", "on"):
+            cls._prefer_local_intents = True
+        elif env_prefer_local in ("0", "false", "no", "off"):
+            cls._prefer_local_intents = False
+        else:
+            cls._prefer_local_intents = bool(config.get("prefer_local_intents", False))
+
+        cls._local_agent_id = str(
+            config.get("local_agent_id", "conversation.home_assistant")
+            or "conversation.home_assistant"
+        ).strip()
+
+        l2_cfg = config_manager.get_app_config("l2", {}) or {}
+        env_l2_mode = os.environ.get("L2_MODE", "").strip().lower()
+        cls._l2_mode = (
+            env_l2_mode
+            or str(l2_cfg.get("mode", "ha_agent") or "ha_agent").strip().lower()
+        )
+        cls._fallback_to_ocg = bool(l2_cfg.get("fallback_to_ocg", True))
+
+        env_tts_voice = os.environ.get("DOUBAO_TTS_VOICE", "").strip()
+        cls._tts_speaker = env_tts_voice or config.get("tts_speaker")
         cls._session_tts_speakers = {
             str(key): str(value)
             for key, value in (config.get("session_tts_speakers") or {}).items()
@@ -164,7 +229,8 @@ class HAManager:
             logger.info(
                 f"[HA] Enabled, base_url={cls._base_url}, "
                 f"agent_id={cls._agent_id or '(default)'}, "
-                f"input_mode={cls._input_mode}"
+                f"prefer_local={cls._prefer_local_intents}, "
+                f"l2_mode={cls._l2_mode}, input_mode={cls._input_mode}"
             )
 
     @classmethod
@@ -194,9 +260,12 @@ class HAManager:
     @classmethod
     def forget_conversation(cls, agent_id: str | None = None) -> None:
         """丢弃某个 agent（默认当前会话）的多轮上下文，下一轮重新开始。"""
+        from core.services.llm.ocg import OCGClient
+
         key = cls._session_key if agent_id is None else agent_id
         if cls._conversation_ids.pop(key, None):
             logger.info(f"[HA] 已清除 {key or '(HA 默认 agent)'} 的对话上下文")
+        OCGClient.reset_session(key or "default")
 
     @classmethod
     def get_session_key(cls) -> str:
@@ -225,9 +294,12 @@ class HAManager:
 
     @classmethod
     async def close(cls):
+        from core.services.llm.ocg import OCGClient
+
         if cls._session and not cls._session.closed:
             await cls._session.close()
         cls._session = None
+        await OCGClient.close()
 
     # ---- conversation id bookkeeping ----
 
@@ -333,13 +405,8 @@ class HAManager:
 
     @classmethod
     async def verify_agent_routes(cls) -> None:
-        """启动时校验配置里的 agent_id 是否存在于 HA（只告警，不阻断启动）。
-
-        写错的 agent_id 会让 HA 直接返回
-        ``HTTP 400 invalid agent ID``，光看运行日志很难定位，所以在启动时
-        就把"配了但 HA 里没有"的 agent 报出来。
-        """
-        if not cls._enabled or not cls._token:
+        """启动时校验配置里的 agent_id 是否存在于 HA（只告警，不阻断启动）。"""
+        if not cls._enabled or not cls._has_real_ha_token():
             return
 
         candidates: set[str] = set()
@@ -370,21 +437,93 @@ class HAManager:
                 )
         logger.info(f"[HA] HA 中可用的 conversation agent: {', '.join(agents)}")
 
+    @staticmethod
+    def _extract_speech(data: dict) -> tuple[str, dict]:
+        response = data.get("response") or {}
+        speech = response.get("speech") or {}
+        reply = ""
+        for kind in ("plain", "ssml"):
+            value = (speech.get(kind) or {}).get("speech")
+            if value:
+                reply = str(value)
+                break
+        return reply, response
+
+    @classmethod
+    async def _try_l1_local_intent(cls, text: str) -> Optional[tuple[str, bool]]:
+        """L1 fast path: try Home Assistant's built-in local intent engine first.
+
+        Returns ``(reply, continue_conversation)`` when a local intent matched,
+        or ``None`` when the utterance should escalate to L2.
+        """
+        if not cls._prefer_local_intents or not cls._has_real_ha_token():
+            return None
+
+        local_agent = cls._local_agent_id or "conversation.home_assistant"
+        status, body = await cls._request_conversation(text, local_agent, "")
+        if status != 200 or not isinstance(body, dict):
+            logger.debug(
+                f"[L1] Local intent check skipped/failed (HTTP {status}): {body}"
+            )
+            return None
+
+        reply, response = cls._extract_speech(body)
+        response_type = str(response.get("response_type") or "").lower()
+        error_code = str(((response.get("data") or {}).get("code")) or "").lower()
+
+        if response_type == "error" or error_code == "no_intent_match":
+            logger.debug(
+                f"[L1] Local intent miss (type={response_type!r}, code={error_code!r}); escalating to L2"
+            )
+            return None
+
+        if reply:
+            logger.info(f"[L1] Local intent matched ({local_agent}): {reply[:100]}")
+            return reply, bool(body.get("continue_conversation", False))
+        return None
+
+    @classmethod
+    async def _process_via_ocg(cls, text: str) -> tuple[Optional[str], bool]:
+        """L2 direct OpenCode Go (OCG) path via DMIT VPS relay or direct endpoint."""
+        from core.services.llm.ocg import OCGClient
+
+        reply = await OCGClient.chat(
+            text, session_key=cls._session_key or "default"
+        )
+        cls.last_error_kind = OCGClient.last_error_kind
+        return reply, True
+
     @classmethod
     async def process(cls, text: str) -> tuple[Optional[str], bool]:
-        """Send text to HA and return ``(reply_text, continue_conversation)``.
+        """Route text through L1 (HA local intent) -> L2 (OCG direct or HA agent).
 
-        Returns ``(None, False)`` on any failure so callers can fall back to
-        a local error prompt.
+        Returns ``(reply_text, continue_conversation)``, or ``(None, False)`` on failure.
         """
+        from core.services.llm.ocg import OCGClient
+
         cls.last_error_kind = None
 
         if not cls.is_enabled():
             logger.warning("[HA] HA is disabled, cannot process text")
             return None, False
 
-        if not cls._token:
+        # Step 1: L1 deterministic local HA intent fast path (< 200ms, offline capable)
+        l1_hit = await cls._try_l1_local_intent(text)
+        if l1_hit is not None:
+            return l1_hit
+
+        # Step 2: L2 direct OpenCode Go (OCG) mode — works even without HA token!
+        if cls._l2_mode == "ocg_direct" and OCGClient.is_configured():
+            return await cls._process_via_ocg(text)
+
+        if not cls._has_real_ha_token():
+            if cls._fallback_to_ocg and OCGClient.is_configured():
+                logger.info(
+                    "[HA] HA token not configured; routing directly to OpenCode Go (OCG)"
+                )
+                return await cls._process_via_ocg(text)
             logger.error("[HA] Long-lived access token is not configured")
+            cls.last_error_kind = "request_failed"
             return None, False
 
         # 本次请求用的 agent：优先当前会话路由到的 agent，失败时回退到
@@ -452,12 +591,18 @@ class HAManager:
             logger.error(
                 f"[HA] conversation/process failed: HTTP {status}: {body}"
             )
+            if cls._fallback_to_ocg and OCGClient.is_configured():
+                logger.warning("[HA] Falling back to direct OpenCode Go (OCG) client")
+                return await cls._process_via_ocg(text)
             cls.last_error_kind = "request_failed"
             return None, False
         else:
             logger.error(
                 "[HA] 所有候选 conversation agent 都被 HA 拒绝，无法继续对话"
             )
+            if cls._fallback_to_ocg and OCGClient.is_configured():
+                logger.warning("[HA] Falling back to direct OpenCode Go (OCG) client")
+                return await cls._process_via_ocg(text)
             cls.last_error_kind = "request_failed"
             return None, False
 
@@ -468,14 +613,7 @@ class HAManager:
             cls._agent_id = agent_id
             cls._session_key = agent_id
 
-        response = data.get("response") or {}
-        speech = response.get("speech") or {}
-        reply = ""
-        for kind in ("plain", "ssml"):
-            value = (speech.get(kind) or {}).get("speech")
-            if value:
-                reply = str(value)
-                break
+        reply, response = cls._extract_speech(data)
 
         new_conversation_id = data.get("conversation_id")
         if new_conversation_id:
@@ -487,9 +625,6 @@ class HAManager:
                 f"[HA] Reply (continue={continue_conversation}): {reply[:100]}"
             )
         else:
-            # HA returned 200 but no speech text (e.g. the cloud LLM executed
-            # the action but produced an empty final response). Log the full
-            # response shape so the next occurrence is diagnosable.
             cls.last_error_kind = "no_speech"
             logger.warning(
                 "[HA] conversation/process returned no speech text: "
@@ -501,23 +636,18 @@ class HAManager:
 
     @classmethod
     async def send(cls, text: str, wait_response: bool = True) -> Optional[str]:
-        """Send text to HA and return the spoken reply (or None)."""
+        """Send text to HA / OCG and return the spoken reply (or None)."""
         full_text = text
-        if cls._rule_prompt:
+        if cls._rule_prompt and cls._l2_mode != "ocg_direct":
             full_text = text + "\n" + cls._rule_prompt
         reply, _continue = await cls.process(full_text)
         return reply
 
     @classmethod
     async def send_with_status(cls, text: str) -> tuple[Optional[str], bool]:
-        """Send text to HA and return ``(reply_text, continue_conversation)``.
-
-        The continuous conversation loop uses the ``continue_conversation``
-        flag returned by HA to decide whether to keep listening for the next
-        turn (``True``) or finish the conversation (``False``).
-        """
+        """Send text to HA / OCG and return ``(reply_text, continue_conversation)``."""
         full_text = text
-        if cls._rule_prompt:
+        if cls._rule_prompt and cls._l2_mode != "ocg_direct":
             full_text = text + "\n" + cls._rule_prompt
         return await cls.process(full_text)
 
@@ -525,7 +655,7 @@ class HAManager:
     async def send_and_play_reply(
         cls, text: str, wait_response: bool = True
     ) -> Optional[str]:
-        """Send text to HA and play the reply through TTS."""
+        """Send text to HA / OCG and play the reply through TTS."""
         reply = await cls.send(text, wait_response=wait_response)
         if reply:
             await cls.play_response_with_tts(reply)
@@ -550,10 +680,14 @@ class HAManager:
         tts_speaker: str | None = None,
         playback_token: int | None = None,
     ) -> bool:
-        """Synthesize text and play it through the speaker.
+        """Synthesize text via Doubao TTS (with disk LRU PCM cache) and play it.
 
-        Returns True if playback was initiated successfully, False otherwise
-        so callers can retry.
+        Flow:
+        1. If speaker == "xiaoai": play via native XiaoAI TTS.
+        2. Check local disk LRU PCM cache -> 0ms offline-capable hit!
+        3. Call Doubao TTS (direct from LAN, never via VPS) and atomically persist
+           short phrases to the cache on clean completion.
+        4. On failure: fall back to XiaoAI native TTS.
         """
         from core.ref import get_speaker
 
@@ -568,9 +702,40 @@ class HAManager:
 
         from core.services.tts.doubao import DoubaoTTS
 
-        tts_config = ConfigManager.instance().get_app_config("tts.doubao", {})
-        api_key = str(tts_config.get("api_key") or "")
-        if not api_key:
+        tts_config = ConfigManager.instance().get_app_config("tts.doubao", {}) or {}
+        api_key = (
+            os.environ.get("DOUBAO_TTS_API_KEY", "").strip()
+            or str(tts_config.get("api_key") or "").strip()
+        )
+        speaker_id = (
+            resolved_tts_speaker
+            or os.environ.get("DOUBAO_TTS_VOICE", "").strip()
+            or tts_config.get("default_speaker", "zh_female_xiaohe_uranus_bigtts")
+        )
+        sample_rate = 24000
+
+        # 1. Zero-latency disk LRU cache check (works even offline!)
+        cache = cls._get_tts_cache()
+        cached_pcm = cache.get(text, speaker=speaker_id, sample_rate=sample_rate)
+        if cached_pcm:
+            try:
+                import open_xiaoai_server
+
+                logger.info(
+                    f"[TTS] Cache hit ({len(cached_pcm)} bytes, speaker={speaker_id}): {text[:40]}"
+                )
+                await open_xiaoai_server.play_pcm(
+                    cached_pcm,
+                    sample_rate=sample_rate,
+                    playback_token=playback_token,
+                )
+                return True
+            except Exception as exc:
+                logger.warning(
+                    f"[TTS] Cached PCM playback failed ({exc}); falling through"
+                )
+
+        if not api_key or api_key.startswith("YOUR_") or api_key.startswith("replace-with-"):
             logger.warning(
                 "[HA] Doubao API Key not configured, "
                 "falling back to XiaoAI native TTS"
@@ -580,8 +745,8 @@ class HAManager:
                 return False
             return bool(await speaker.play(text=text, blocking=True))
 
-        speaker_id = resolved_tts_speaker or tts_config.get(
-            "default_speaker", "zh_female_xiaohe_uranus_bigtts"
+        cache_path = cache.prepare_cache_path(
+            text, speaker=speaker_id, sample_rate=sample_rate
         )
         try:
             # Explicit resource_id from config overrides auto-detection.
@@ -601,8 +766,9 @@ class HAManager:
                     resource_id=tts.resource_id,
                     speaker=speaker_id,
                     format=resolved_format,
-                    sample_rate=24000,
+                    sample_rate=sample_rate,
                     playback_token=playback_token,
+                    cache_path=cache_path,
                 )
             else:
                 await open_xiaoai_server.tts_play(
@@ -611,8 +777,9 @@ class HAManager:
                     resource_id=tts.resource_id,
                     speaker=speaker_id,
                     format=resolved_format,
-                    sample_rate=24000,
+                    sample_rate=sample_rate,
                     playback_token=playback_token,
+                    cache_path=cache_path,
                 )
             return True
         except Exception as exc:

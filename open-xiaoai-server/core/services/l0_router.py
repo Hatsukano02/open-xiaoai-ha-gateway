@@ -1,0 +1,141 @@
+"""L0 deterministic local speaker/media router (< 10ms, zero HA/LLM round-trip).
+
+Intercepts direct speaker-body commands (pause/stop/resume/volume/mute) right
+after local ASR so they respond instantaneously and stay 100% functional offline.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+from typing import Optional
+
+from core.utils.logger import logger
+
+
+@dataclass(frozen=True)
+class L0Action:
+    kind: str  # "pause" | "resume" | "volume_up" | "volume_down" | "volume_set" | "mute"
+    reply: Optional[str] = None
+    value: Optional[int] = None
+
+
+_PAUSE_KEYWORDS = (
+    "停一下",
+    "暂停播放",
+    "暂停音乐",
+    "暂停",
+    "别播了",
+    "别说了",
+    "闭嘴",
+    "安静",
+    "停止播放",
+)
+
+_RESUME_KEYWORDS = (
+    "继续播放",
+    "恢复播放",
+    "接着播",
+    "继续放歌",
+)
+
+_VOLUME_UP_KEYWORDS = (
+    "声音大一点",
+    "声音大点",
+    "大点声",
+    "大声一点",
+    "调大音量",
+    "音量调大",
+    "音量加",
+    "加大音量",
+)
+
+_VOLUME_DOWN_KEYWORDS = (
+    "声音小一点",
+    "声音小点",
+    "小点声",
+    "小声一点",
+    "调小音量",
+    "音量调小",
+    "音量减",
+    "减小音量",
+)
+
+_VOLUME_SET_RE = re.compile(
+    r"(?:音量|声音)(?:调到|设为|调成|设置成|调至)?(?:百分之)?(\d{1,3})"
+)
+
+_MUTE_KEYWORDS = (
+    "静音",
+    "开启静音",
+)
+
+
+def _normalize(text: str) -> str:
+    cleaned = (text or "").strip().lower()
+    return re.sub(r"[\s，。！？、,.!?]+", "", cleaned)
+
+
+def match_l0_command(text: str) -> Optional[L0Action]:
+    """Match a short deterministic speaker/media command.
+
+    Returns ``None`` for anything that looks like a smart-home device control or
+    general question so it flows normally to L1 (HA local) / L2 (OCG LLM).
+    """
+    norm = _normalize(text)
+    if not norm or len(norm) > 16:
+        return None
+
+    # Do not hijack smart-home commands mentioning rooms/appliances
+    if any(
+        token in norm
+        for token in ("空调", "灯", "插座", "电视", "窗帘", "温度", "湿度", "风扇")
+    ):
+        return None
+
+    m = _VOLUME_SET_RE.search(norm)
+    if m:
+        vol = max(0, min(100, int(m.group(1))))
+        return L0Action(kind="volume_set", value=vol, reply=f"音量已调到{vol}")
+
+    if any(kw == norm or norm.endswith(kw) for kw in _MUTE_KEYWORDS):
+        return L0Action(kind="mute", value=0, reply=None)
+
+    if any(kw in norm for kw in _VOLUME_UP_KEYWORDS):
+        return L0Action(kind="volume_up", value=10, reply="音量已调大")
+
+    if any(kw in norm for kw in _VOLUME_DOWN_KEYWORDS):
+        return L0Action(kind="volume_down", value=-10, reply="音量已调小")
+
+    if any(kw in norm for kw in _RESUME_KEYWORDS):
+        return L0Action(kind="resume", reply=None)
+
+    if any(kw == norm or kw in norm for kw in _PAUSE_KEYWORDS):
+        return L0Action(kind="pause", reply=None)
+
+    return None
+
+
+async def execute_l0_action(action: L0Action, speaker) -> Optional[str]:
+    """Execute a matched L0 action directly on the speaker."""
+    if not speaker:
+        return None
+
+    logger.info(f"[L0] Executing local speaker command: {action}")
+    try:
+        if action.kind == "pause":
+            await speaker.stop_device_audio()
+        elif action.kind == "resume":
+            await speaker.set_playing(True)
+        elif action.kind == "mute":
+            await speaker.set_volume(0)
+        elif action.kind == "volume_set" and action.value is not None:
+            await speaker.set_volume(action.value)
+        elif action.kind == "volume_up":
+            await speaker.adjust_volume(action.value or 10)
+        elif action.kind == "volume_down":
+            await speaker.adjust_volume(action.value or -10)
+    except Exception as exc:
+        logger.warning(f"[L0] Action {action.kind} failed: {type(exc).__name__}: {exc}")
+
+    return action.reply

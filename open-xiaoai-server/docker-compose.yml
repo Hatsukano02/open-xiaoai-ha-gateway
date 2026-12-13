@@ -16,11 +16,25 @@ services:
       - HA_ENABLE=1 # 启用 Home Assistant 集成（默认启用）
       - API_SERVER_ENABLE=1 # 启用 HTTP API（可选）
       - API_SERVER_HOST=0.0.0.0 # 容器内必须监听 0.0.0.0 才能对外暴露
-      # - OPEN_XIAOAI_TOKEN=your-secret-token # 与音箱端 token.txt 一致（可选）
+      - AUDIO_INPUT_AEC_MODE=${AUDIO_INPUT_AEC_MODE:-oh2p_2ch} # oh2p_2ch | oh2p_raw_4ch | mono
+      - HA_PREFER_LOCAL_INTENTS=${HA_PREFER_LOCAL_INTENTS:-1} # L1 优先本地意图
+      - L2_MODE=${L2_MODE:-ocg_direct} # ocg_direct | ha_agent
+      - TTS_CACHE_DIR=/app/open-xiaoai-server/tts_cache
+      # - OPEN_XIAOAI_TOKEN=your-secret-token # 与音箱端 -t 鉴权一致
+      # - HA_BASE_URL=http://192.168.5.10:8123
+      # - HA_TOKEN=your-ha-long-lived-token
+      # - OCG_BASE_URL=https://ocg-relay.example.com/ocg/v1
+      # - OCG_API_KEY=your-opencode-go-api-key
+      # - OCG_MODEL=deepseek-v4.1-flash
+      # - OCG_RELAY_TOKEN=your-vps-relay-token
+      # - DOUBAO_TTS_API_KEY=your-doubao-api-key
+      # - DOUBAO_TTS_VOICE=zh_female_shuangkuaisisi_moon_bigtts
     volumes:
-      # 配置文件（含 ha.token / 豆包 api_key 等敏感信息，不入镜像）
+      # 配置文件（含敏感信息，不入镜像；纯环境变量部署时也可使用镜像内置默认 config.py）
       - ./config.py:/app/open-xiaoai-server/config.py
       # 模型目录：VAD + KWS + Paraformer ASR（见 README 模型文件一节）
       - ./core/models:/app/open-xiaoai-server/core/models
+      # 豆包 TTS 高频短句本地 PCM LRU 缓存
+      - ./tts_cache:/app/open-xiaoai-server/tts_cache
     stdin_open: true
     tty: true

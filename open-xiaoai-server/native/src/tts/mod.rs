@@ -219,10 +219,32 @@ fn detect_format_from_path(path: &str) -> String {
         .unwrap_or_else(|| "mp3".to_string())
 }
 
+fn save_pcm_cache_atomic(cache_path: &str, pcm: &[u8]) {
+    if pcm.is_empty() {
+        return;
+    }
+    let path = Path::new(cache_path);
+    if let Some(parent) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(parent) {
+            crate::pylog_error!("[TTS] Failed to create cache dir {:?}: {}", parent, e);
+            return;
+        }
+    }
+    let tmp_path = format!("{cache_path}.tmp.{}", std::process::id());
+    if let Err(e) = std::fs::write(&tmp_path, pcm) {
+        crate::pylog_error!("[TTS] Failed to write cache tmp {}: {}", tmp_path, e);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        crate::pylog_error!("[TTS] Failed to rename cache file {}: {}", cache_path, e);
+    }
+}
+
 /// Stream TTS: fetch audio from Doubao API, decode to PCM in chunks, and play via WebSocket.
-/// Supports MP3, OGG Vorbis, WAV, FLAC formats.
+/// Supports MP3, OGG Vorbis, WAV, FLAC formats. Optionally saves complete decoded PCM to `cache_path`.
 #[pyfunction]
-#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, cache_path=None))]
 pub fn tts_stream_play(
     py: Python<'_>,
     text: String,
@@ -235,6 +257,7 @@ pub fn tts_stream_play(
     emotion: Option<String>,
     context_texts: Option<Vec<String>>,
     playback_token: Option<u64>,
+    cache_path: Option<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let playback_token = playback_token.unwrap_or_else(|| begin_playback_session());
@@ -264,6 +287,7 @@ pub fn tts_stream_play(
 
         let mut decoder = StreamingDecoder::new(&format, sample_rate);
         let mut playback_buffer = PcmPlaybackBuffer::new(sample_rate);
+        let mut cache_pcm: Option<Vec<u8>> = cache_path.as_ref().map(|_| Vec::new());
         let mut accumulated_size: usize = 0;
         let mut first_audio_chunk_ms: Option<u128> = None;
         let mut playback_started_ms: Option<u128> = None;
@@ -288,6 +312,9 @@ pub fn tts_stream_play(
             total_encoded_bytes += chunk.len();
 
             if is_pcm_passthrough {
+                if let Some(ref mut buf) = cache_pcm {
+                    buf.extend_from_slice(&chunk);
+                }
                 playback_buffer.push(&chunk);
                 total_pcm_bytes += chunk.len();
                 for pcm_chunk in playback_buffer.drain_ready_chunks() {
@@ -324,6 +351,9 @@ pub fn tts_stream_play(
             if accumulated_size >= STREAM_BUFFER_THRESHOLD {
                 match decoder.decode_all() {
                     Ok(pcm) if !pcm.is_empty() => {
+                        if let Some(ref mut buf) = cache_pcm {
+                            buf.extend_from_slice(&pcm);
+                        }
                         total_pcm_bytes += pcm.len();
                         playback_buffer.push(&pcm);
                         for pcm_chunk in playback_buffer.drain_ready_chunks() {
@@ -364,6 +394,9 @@ pub fn tts_stream_play(
         match decoder.decode_all() {
             Ok(pcm) if !pcm.is_empty() => {
                 if !is_pcm_passthrough {
+                    if let Some(ref mut buf) = cache_pcm {
+                        buf.extend_from_slice(&pcm);
+                    }
                     playback_buffer.push(&pcm);
                 }
             }
@@ -435,6 +468,10 @@ pub fn tts_stream_play(
                 total_pcm_bytes,
                 err_msg
             );
+        } else if is_playback_session_active(playback_token) {
+            if let (Some(path), Some(buf)) = (cache_path.as_deref(), cache_pcm.as_deref()) {
+                save_pcm_cache_atomic(path, buf);
+            }
         }
 
         sleep_until_playback_finishes(remaining_ms, playback_token).await;
@@ -668,9 +705,9 @@ pub fn tts_stream_play_background(
     })
 }
 
-/// Non-streaming TTS: fetch all audio, decode to PCM, then play.
+/// Non-streaming TTS: fetch all audio, decode to PCM, optionally cache, then play.
 #[pyfunction]
-#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None))]
+#[pyo3(signature = (text, api_key, resource_id, speaker, speed=1.0, format="mp3".to_string(), sample_rate=24000, emotion=None, context_texts=None, playback_token=None, cache_path=None))]
 pub fn tts_play(
     py: Python<'_>,
     text: String,
@@ -683,6 +720,7 @@ pub fn tts_play(
     emotion: Option<String>,
     context_texts: Option<Vec<String>>,
     playback_token: Option<u64>,
+    cache_path: Option<String>,
 ) -> PyResult<Bound<'_, PyAny>> {
     pyo3_async_runtimes::tokio::future_into_py(py, async move {
         let playback_token = playback_token.unwrap_or_else(begin_playback_session);
@@ -701,6 +739,10 @@ pub fn tts_play(
             .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(e))?;
         let pcm_len = pcm.len();
         let pcm_ready_ms = started_at.elapsed().as_millis();
+
+        if let Some(path) = cache_path.as_deref() {
+            save_pcm_cache_atomic(path, &pcm);
+        }
 
         play_pcm_with_buffer(pcm, sample_rate, playback_token).await;
 
@@ -1025,6 +1067,23 @@ pub fn stop_tts_playback(token: Option<u64>) {
     });
 }
 
+/// Play raw 16-bit mono PCM bytes directly via the throttled, cancellable playback pipeline.
+#[pyfunction]
+#[pyo3(signature = (pcm_data, sample_rate=24000, playback_token=None))]
+pub fn play_pcm(
+    py: Python<'_>,
+    pcm_data: Py<PyBytes>,
+    sample_rate: u32,
+    playback_token: Option<u64>,
+) -> PyResult<Bound<'_, PyAny>> {
+    let pcm = pcm_data.as_bytes(py).to_vec();
+    pyo3_async_runtimes::tokio::future_into_py(py, async move {
+        let token = playback_token.unwrap_or_else(begin_playback_session);
+        play_pcm_with_buffer(pcm, sample_rate, token).await;
+        Ok(())
+    })
+}
+
 pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(begin_playback_session, m)?)?;
     m.add_function(wrap_pyfunction!(tts_stream_play, m)?)?;
@@ -1035,5 +1094,6 @@ pub fn init_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(decode_audio, m)?)?;
     m.add_function(wrap_pyfunction!(stop_tts_playback, m)?)?;
     m.add_function(wrap_pyfunction!(play_audio_file, m)?)?;
+    m.add_function(wrap_pyfunction!(play_pcm, m)?)?;
     Ok(())
 }

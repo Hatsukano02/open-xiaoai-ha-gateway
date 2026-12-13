@@ -145,16 +145,36 @@ class WakeupSessionManager:
             await self._start_ha_conversation()
 
     async def _start_ha_conversation(self):
-        """Start an HA continuous conversation session.
+        """Start an HA / OCG continuous conversation session.
 
-        Runs independently: VAD -> ASR -> HA conversation/process -> TTS.
+        Runs independently: VAD -> ASR -> L0/L1/L2 -> TTS.
         KWS is paused during the conversation and resumed when done.
+        AirPlay 2 volume is ducked on enter and guaranteed to be restored on exit.
         """
         from core.ha_conversation import HAAssistConversationController
+        from core.ref import get_vad
 
         kws = get_kws()
+        vad = get_vad()
+        speaker = get_speaker()
+        airplay_cfg = self.config.get_app_config("airplay", {}) or {}
+        duck_enabled = bool(airplay_cfg.get("duck_enabled", True))
+        duck_percent = int(airplay_cfg.get("duck_percent", 20))
+        restore_percent = int(airplay_cfg.get("restore_percent", 100))
+
         if kws:
             kws.pause()
+            if getattr(kws, "stream", None):
+                kws.stream.clear_input()
+        if vad and getattr(vad, "stream", None):
+            vad.stream.clear_input()
+
+        if duck_enabled and speaker:
+            try:
+                await speaker.airplay_duck(duck_percent)
+            except Exception as exc:
+                logger.debug(f"[Wakeup] airplay_duck error: {exc}")
+
         try:
             self._ha_controller = HAAssistConversationController()
             self._ha_task = asyncio.create_task(self._ha_controller.start())
@@ -169,7 +189,14 @@ class WakeupSessionManager:
         finally:
             self._ha_controller = None
             self._ha_task = None
+            if duck_enabled and speaker:
+                try:
+                    await speaker.airplay_restore(restore_percent)
+                except Exception as exc:
+                    logger.debug(f"[Wakeup] airplay_restore error: {exc}")
             if kws:
+                if getattr(kws, "stream", None):
+                    kws.stream.clear_input()
                 kws.resume()
 
     async def reset_all_sessions(self):

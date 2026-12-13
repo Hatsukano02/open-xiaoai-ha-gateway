@@ -236,9 +236,23 @@ class HAAssistConversationController:
                 logger.info(f"Exit keyword: {kw}", module=self.LOG_MODULE)
                 return "exit"
 
-        # 4. Send to Home Assistant and wait for the spoken reply.
+        # 3.5 L0 ultra-fast local speaker/media interception (< 10ms, offline capable)
+        if bool(self.config.get_app_config("l0.enabled", True)):
+            from core.services.l0_router import execute_l0_action, match_l0_command
+
+            l0_action = match_l0_command(text)
+            if l0_action is not None:
+                l0_reply = await execute_l0_action(l0_action, get_speaker())
+                if l0_reply:
+                    await self._stop_recording()
+                    await self._play_tts(l0_reply)
+                    await self._play_notify()
+                    await self._start_recording()
+                return "continue"
+
+        # 4. Send to L1 (HA local intent) -> L2 (OCG LLM / HA Agent)
         #    Play the "send" sound first so the user gets immediate feedback
-        #    while HA (possibly via a cloud LLM) is still working.
+        #    while the backend is working.
         await self._play_send_sound()
         # rule_prompt is appended inside send_with_status().
         response, continue_conv = await self.backend.send_with_status(text)

@@ -1,0 +1,369 @@
+"""OH2P hardware-reference Acoustic Echo Cancellation (AEC) via SpeexDSP.
+
+Designed for Xiaomi Smart Speaker Pro (OH2P, firmware 1.62.2):
+- ``oh2p_2ch``: interleaved 2-channel S16_LE ``[mic, ref]`` @ 16 kHz produced by
+  Fork #1 ``open-xiaoai-client`` (where ``mic = ch0 >> 12``, ``ref = ch3 >> 16``).
+- ``oh2p_raw_4ch``: raw interleaved 4-channel S32_LE ``[ch0, ch1, ch2, ch3]``
+  @ 16 kHz directly from ALSA ``Capture`` (channels 0..2 are mics; channel 3 is
+  the hardware playback reference including TTS, music, and AirPlay 2).
+- ``mono``: passthrough (no AEC, preserves upstream 1ch S16_LE compatibility).
+
+All DSP runs strictly in local RAM with zero cloud audio transmission.
+"""
+
+from __future__ import annotations
+
+import ctypes as C
+import ctypes.util
+import math
+import os
+import threading
+from typing import Optional
+
+import numpy as np
+
+from core.utils.logger import logger
+
+RATE = 16000
+FRAME = 160  # 10ms @ 16kHz
+DEFAULT_FILTER_LENGTH = 3200  # 200ms echo tail
+SPEEX_ECHO_SET_SAMPLING_RATE = 24
+
+
+def _load_speexdsp_library() -> C.CDLL:
+    """Locate and load libspeexdsp across Linux (amd64/arm64) and macOS."""
+    candidates = [
+        "libspeexdsp.so.1",
+        "libspeexdsp.so",
+        "libspeexdsp.1.dylib",
+        "libspeexdsp.dylib",
+        "/opt/homebrew/lib/libspeexdsp.dylib",
+        "/usr/local/lib/libspeexdsp.dylib",
+    ]
+    found = ctypes.util.find_library("speexdsp")
+    if found and found not in candidates:
+        candidates.insert(0, found)
+
+    last_err: Optional[Exception] = None
+    for name in candidates:
+        try:
+            return C.CDLL(name)
+        except OSError as exc:
+            last_err = exc
+    raise RuntimeError(
+        f"Unable to load libspeexdsp (tried {candidates}): {last_err}"
+    )
+
+
+class SpeexEchoCanceller:
+    """Thin ctypes wrapper over libspeexdsp's synchronous echo canceller."""
+
+    def __init__(
+        self,
+        sample_rate: int = RATE,
+        frame_size: int = FRAME,
+        filter_length: int = DEFAULT_FILTER_LENGTH,
+    ) -> None:
+        self.sample_rate = int(sample_rate)
+        self.frame_size = int(frame_size)
+        self.filter_length = int(filter_length)
+        self._lib = _load_speexdsp_library()
+
+        lib = self._lib
+        lib.speex_echo_state_init.argtypes = [C.c_int, C.c_int]
+        lib.speex_echo_state_init.restype = C.c_void_p
+        lib.speex_echo_state_destroy.argtypes = [C.c_void_p]
+        lib.speex_echo_state_destroy.restype = None
+        lib.speex_echo_state_reset.argtypes = [C.c_void_p]
+        lib.speex_echo_state_reset.restype = None
+        lib.speex_echo_ctl.argtypes = [C.c_void_p, C.c_int, C.c_void_p]
+        lib.speex_echo_ctl.restype = C.c_int
+        lib.speex_echo_cancellation.argtypes = [
+            C.c_void_p,
+            C.c_void_p,
+            C.c_void_p,
+            C.c_void_p,
+        ]
+        lib.speex_echo_cancellation.restype = None
+
+        self._state = lib.speex_echo_state_init(
+            self.frame_size, self.filter_length
+        )
+        if not self._state:
+            raise RuntimeError("speex_echo_state_init failed")
+
+        rate = C.c_int(self.sample_rate)
+        if (
+            lib.speex_echo_ctl(
+                self._state, SPEEX_ECHO_SET_SAMPLING_RATE, C.byref(rate)
+            )
+            != 0
+        ):
+            self.close()
+            raise RuntimeError("speex_echo_ctl(SET_SAMPLING_RATE) failed")
+
+    def process_frame(
+        self, mic: np.ndarray, reference: np.ndarray
+    ) -> np.ndarray:
+        """Cancel echo from a single ``frame_size`` int16 frame."""
+        mic_c = np.ascontiguousarray(mic, dtype=np.int16)
+        ref_c = np.ascontiguousarray(reference, dtype=np.int16)
+        if mic_c.shape != (self.frame_size,) or ref_c.shape != (
+            self.frame_size,
+        ):
+            raise ValueError(
+                f"Expected frame shape ({self.frame_size},), "
+                f"got mic={mic_c.shape}, ref={ref_c.shape}"
+            )
+        if not self._state:
+            raise RuntimeError("SpeexEchoCanceller is closed")
+
+        output = np.empty(self.frame_size, dtype=np.int16)
+        self._lib.speex_echo_cancellation(
+            self._state,
+            mic_c.ctypes.data,
+            ref_c.ctypes.data,
+            output.ctypes.data,
+        )
+        return output
+
+    def reset(self) -> None:
+        if self._state:
+            self._lib.speex_echo_state_reset(self._state)
+
+    def close(self) -> None:
+        if self._state:
+            self._lib.speex_echo_state_destroy(self._state)
+            self._state = None
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class AudioInputAECProcessor:
+    """Thread-safe pre-GlobalStream AEC stage with residual frame buffering + AGC."""
+
+    VALID_MODES = {"mono", "oh2p_2ch", "oh2p_raw_4ch"}
+
+    def __init__(
+        self,
+        mode: str = "mono",
+        sample_rate: int = RATE,
+        frame_size: int = FRAME,
+        filter_length: int = DEFAULT_FILTER_LENGTH,
+        max_gain: float = 16.0,
+        target_peak: float = 30000.0,
+        mic_shift: int = 12,
+        ref_shift: int = 16,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.sample_rate = int(sample_rate)
+        self.frame_size = int(frame_size)
+        self.filter_length = int(filter_length)
+        self.max_gain = max(1.0, float(max_gain))
+        self.target_peak = max(1000.0, min(32767.0, float(target_peak)))
+        self.mic_shift = int(mic_shift)
+        self.ref_shift = int(ref_shift)
+
+        self._mode = "mono"
+        self._echo: Optional[SpeexEchoCanceller] = None
+        self._residual = bytearray()
+        self.gain: float = self.max_gain
+        self.frames_processed: int = 0
+        self.clipped_mic_samples: int = 0
+        self._fallback_warned: bool = False
+
+        self.configure(mode=mode)
+
+    @staticmethod
+    def normalize_mode(mode: str | None) -> str:
+        raw = str(mode or "mono").strip().lower()
+        if raw in ("oh2p_2ch", "2ch", "aec_2ch"):
+            return "oh2p_2ch"
+        if raw in ("oh2p_raw_4ch", "raw_4ch", "4ch"):
+            return "oh2p_raw_4ch"
+        return "mono"
+
+    @property
+    def mode(self) -> str:
+        return self._mode
+
+    @property
+    def enabled(self) -> bool:
+        return self._mode != "mono" and self._echo is not None
+
+    def configure(
+        self,
+        mode: str | None = None,
+        filter_length: int | None = None,
+        max_gain: float | None = None,
+    ) -> None:
+        """Apply runtime configuration safely (idempotent when unchanged)."""
+        next_mode = self.normalize_mode(mode if mode is not None else self._mode)
+        next_filter = (
+            int(filter_length) if filter_length is not None else self.filter_length
+        )
+        next_max_gain = (
+            max(1.0, float(max_gain)) if max_gain is not None else self.max_gain
+        )
+
+        with self._lock:
+            needs_reinit = (
+                next_mode != self._mode
+                or next_filter != self.filter_length
+                or (next_mode != "mono" and self._echo is None)
+            )
+            self.max_gain = next_max_gain
+            self.gain = min(self.gain, self.max_gain)
+            self.filter_length = next_filter
+            self._mode = next_mode
+            self._residual.clear()
+
+            if not needs_reinit:
+                return
+
+            if self._echo is not None:
+                self._echo.close()
+                self._echo = None
+
+            if next_mode == "mono":
+                logger.info("[AEC] Disabled (mono passthrough mode)")
+                return
+
+            try:
+                self._echo = SpeexEchoCanceller(
+                    sample_rate=self.sample_rate,
+                    frame_size=self.frame_size,
+                    filter_length=self.filter_length,
+                )
+                self.gain = self.max_gain
+                self._fallback_warned = False
+                logger.info(
+                    f"[AEC] Enabled SpeexDSP AEC: mode={next_mode}, "
+                    f"rate={self.sample_rate}, frame={self.frame_size}, "
+                    f"filter_length={self.filter_length}, max_gain={self.max_gain}"
+                )
+            except Exception as exc:
+                self._echo = None
+                if not self._fallback_warned:
+                    self._fallback_warned = True
+                    logger.error(
+                        f"[AEC] Failed to initialize libspeexdsp ({exc}); "
+                        "falling back to raw mic channel extraction without AEC"
+                    )
+
+    def reset(self) -> None:
+        """Reset echo filter state and discard partial buffered frames."""
+        with self._lock:
+            self._residual.clear()
+            self.gain = self.max_gain
+            if self._echo is not None:
+                self._echo.reset()
+
+    def close(self) -> None:
+        with self._lock:
+            self._residual.clear()
+            if self._echo is not None:
+                self._echo.close()
+                self._echo = None
+
+    def process(self, raw: bytes) -> bytes:
+        """Transform incoming audio bytes into clean mono 16kHz S16_LE PCM."""
+        if not raw:
+            return b""
+
+        with self._lock:
+            if self._mode == "mono":
+                return raw
+
+            bytes_per_frame = 4 if self._mode == "oh2p_2ch" else 16
+            block_bytes = self.frame_size * bytes_per_frame
+
+            self._residual.extend(raw)
+            usable_len = (len(self._residual) // block_bytes) * block_bytes
+            if usable_len == 0:
+                return b""
+
+            chunk = bytes(self._residual[:usable_len])
+            del self._residual[:usable_len]
+
+            if self._mode == "oh2p_2ch":
+                pair = np.frombuffer(chunk, dtype="<i2").reshape(-1, 2)
+                mic = pair[:, 0]
+                reference = pair[:, 1]
+            else:
+                channels = np.frombuffer(chunk, dtype="<i4").reshape(-1, 4)
+                scaled_mic = channels[:, 0].astype(np.int64) >> self.mic_shift
+                self.clipped_mic_samples += int(
+                    np.count_nonzero(
+                        (scaled_mic > 32767) | (scaled_mic < -32768)
+                    )
+                )
+                mic = np.clip(scaled_mic, -32768, 32767).astype(np.int16)
+                reference = (channels[:, 3] >> self.ref_shift).astype(np.int16)
+
+            if self._echo is None:
+                # Degraded fallback: return extracted mic channel without crashing.
+                return np.ascontiguousarray(mic, dtype="<i2").tobytes()
+
+            cleaned = np.concatenate(
+                [
+                    self._echo.process_frame(
+                        mic[i : i + self.frame_size],
+                        reference[i : i + self.frame_size],
+                    )
+                    for i in range(0, len(mic), self.frame_size)
+                ]
+            ).astype(np.float32)
+
+            peak = max(float(np.max(np.abs(cleaned))), 1.0)
+            target = min(self.max_gain, self.target_peak / peak)
+            recovery = 1.0 - math.exp(-len(mic) / float(self.sample_rate))
+            self.gain = (
+                target
+                if target < self.gain
+                else self.gain + (target - self.gain) * recovery
+            )
+            self.frames_processed += len(mic) // self.frame_size
+
+            out = np.clip(
+                np.rint(cleaned * self.gain), -32768, 32767
+            ).astype("<i2")
+            return out.tobytes()
+
+    def stats(self) -> dict[str, object]:
+        with self._lock:
+            return {
+                "mode": self._mode,
+                "enabled": self._echo is not None and self._mode != "mono",
+                "frames_processed": self.frames_processed,
+                "clipped_mic_samples": self.clipped_mic_samples,
+                "gain": round(self.gain, 3),
+            }
+
+
+def resolve_aec_mode_from_env_or_config(config_manager) -> tuple[str, int, float]:
+    """Resolve (mode, filter_length, max_gain) with env var taking precedence."""
+    aec_cfg = config_manager.get_app_config("audio_input.aec", {}) or {}
+    env_mode = os.environ.get("AUDIO_INPUT_AEC_MODE", "").strip()
+    if env_mode:
+        mode = env_mode
+    elif aec_cfg.get("enabled"):
+        mode = str(aec_cfg.get("mode", "oh2p_2ch") or "oh2p_2ch")
+    else:
+        mode = str(aec_cfg.get("mode", "mono") or "mono")
+
+    try:
+        filter_length = int(aec_cfg.get("filter_length", DEFAULT_FILTER_LENGTH))
+    except (TypeError, ValueError):
+        filter_length = DEFAULT_FILTER_LENGTH
+
+    try:
+        max_gain = float(aec_cfg.get("max_gain", 16.0))
+    except (TypeError, ValueError):
+        max_gain = 16.0
+
+    return mode, filter_length, max_gain

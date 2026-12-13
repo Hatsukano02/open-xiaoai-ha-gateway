@@ -1,6 +1,5 @@
 use crate::python::PythonManager;
 use open_xiaoai::base::{AppError, VERSION};
-use open_xiaoai::services::audio::config::AudioConfig;
 use open_xiaoai::services::connect::data::{Event, Request, Response, Stream};
 use open_xiaoai::services::connect::handler::MessageHandler;
 use open_xiaoai::services::connect::message::{MessageManager, WsStream};
@@ -44,19 +43,17 @@ async fn test() -> Result<(), AppError> {
 
     // Only start recording if audio input is enabled
     if is_audio_input_enabled() {
+        let rec_cfg = crate::recording_config();
+        crate::pylog!(
+            "[AppServer] 🎙️ 启动录音配置: pcm={}, channels={}, bits={}, rate={}, buffer={}",
+            rec_cfg.pcm,
+            rec_cfg.channels,
+            rec_cfg.bits_per_sample,
+            rec_cfg.sample_rate,
+            rec_cfg.buffer_size
+        );
         let _ = RPC::instance()
-            .call_remote(
-                "start_recording",
-                Some(json!(AudioConfig {
-                    pcm: "noop".into(),
-                    channels: 1,
-                    bits_per_sample: 16,
-                    sample_rate: 16000,
-                    period_size: 1440 / 4,
-                    buffer_size: 1440,
-                })),
-                None,
-            )
+            .call_remote("start_recording", Some(json!(rec_cfg)), None)
             .await;
     }
 

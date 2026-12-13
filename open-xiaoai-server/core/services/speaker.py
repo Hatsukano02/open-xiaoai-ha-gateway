@@ -216,6 +216,69 @@ class SpeakerManager:
         res = await self.run_shell(command)
         return '"code":0' in res.stdout
 
+    async def airplay_duck(self, percent: int = 20) -> bool:
+        """Duck OH2P AirPlay 2 volume (`airplay_vol`) on wakeup."""
+        clamped = max(0, min(100, int(percent)))
+        try:
+            raw = await get_xiaoai().call_remote(
+                "airplay_duck", {"percent": clamped}, timeout=3000
+            )
+            data = json_decode(raw) or {}
+            if isinstance(data, dict) and data.get("ok"):
+                logger.debug(f"[Speaker] airplay_duck({clamped}%) -> {data}")
+                return True
+        except Exception as exc:
+            logger.debug(
+                f"[Speaker] Structured airplay_duck unavailable ({exc}); trying amixer fallback"
+            )
+        res = await self.run_shell(
+            f"amixer -c 0 sset airplay_vol {clamped}% >/dev/null 2>&1"
+        )
+        return res.exit_code == 0
+
+    async def airplay_restore(self, percent: int = 100) -> bool:
+        """Restore OH2P AirPlay 2 volume (`airplay_vol`) after conversation exit."""
+        clamped = max(0, min(100, int(percent)))
+        try:
+            raw = await get_xiaoai().call_remote(
+                "airplay_restore", {"percent": clamped}, timeout=3000
+            )
+            data = json_decode(raw) or {}
+            if isinstance(data, dict) and data.get("ok"):
+                logger.debug(f"[Speaker] airplay_restore({clamped}%) -> {data}")
+                return True
+        except Exception as exc:
+            logger.debug(
+                f"[Speaker] Structured airplay_restore unavailable ({exc}); trying amixer fallback"
+            )
+        res = await self.run_shell(
+            f"amixer -c 0 sset airplay_vol {clamped}% >/dev/null 2>&1"
+        )
+        return res.exit_code == 0
+
+    async def set_volume(self, percent: int) -> bool:
+        """Set speaker master volume (0-100)."""
+        clamped = max(0, min(100, int(percent)))
+        res = await self.run_shell(f"mphelper volume_set {clamped}")
+        return res.exit_code == 0
+
+    async def adjust_volume(self, delta: int) -> bool:
+        """Increase or decrease speaker volume by a step."""
+        cmd = "mphelper volume_up" if delta >= 0 else "mphelper volume_down"
+        res = await self.run_shell(cmd)
+        return res.exit_code == 0
+
+    async def get_capabilities(self) -> dict:
+        """Query structured capabilities from Fork #1 client."""
+        try:
+            raw = await get_xiaoai().call_remote("get_capabilities", None, timeout=3000)
+            data = json_decode(raw)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
+
     async def run_shell(self, script: str, timeout=10000):
         """
         执行脚本

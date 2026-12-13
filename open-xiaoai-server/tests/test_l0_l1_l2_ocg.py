@@ -1,0 +1,239 @@
+"""Tests for L0 router, L1 HA local-first intent, and L2 OpenCode Go (OCG) via DMIT VPS relay."""
+
+import asyncio
+import os
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from aiohttp import web
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from core.ha import HAManager
+from core.services.l0_router import match_l0_command
+from core.services.llm.ocg import OCGClient, sanitize_for_speech
+
+
+class L0RouterTest(unittest.TestCase):
+    def test_matches_direct_speaker_and_media_commands(self):
+        self.assertEqual(match_l0_command("停一下").kind, "pause")
+        self.assertEqual(match_l0_command("闭嘴！").kind, "pause")
+        self.assertEqual(match_l0_command("继续播放").kind, "resume")
+        self.assertEqual(match_l0_command("声音大一点").kind, "volume_up")
+        self.assertEqual(match_l0_command("小点声").kind, "volume_down")
+        vol = match_l0_command("音量调到45")
+        self.assertIsNotNone(vol)
+        self.assertEqual(vol.kind, "volume_set")
+        self.assertEqual(vol.value, 45)
+        self.assertEqual(match_l0_command("静音").kind, "mute")
+
+    def test_does_not_hijack_smart_home_commands_or_questions(self):
+        self.assertIsNone(match_l0_command("打开客厅灯"))
+        self.assertIsNone(match_l0_command("把空调声音调小一点"))
+        self.assertIsNone(match_l0_command("现在屋里多少度"))
+        self.assertIsNone(match_l0_command("今天北京天气怎么样"))
+
+
+class SanitizeSpeechTest(unittest.TestCase):
+    def test_strips_markdown_and_code_blocks(self):
+        raw = "好的！**客厅灯**已打开。\n```json\n{\"ok\": true}\n```\n详情见 [文档](https://example.com) 和 `entity_id`。"
+        cleaned = sanitize_for_speech(raw)
+        self.assertNotIn("```", cleaned)
+        self.assertNotIn("**", cleaned)
+        self.assertIn("客厅灯", cleaned)
+        self.assertIn("文档", cleaned)
+        self.assertIn("entity_id", cleaned)
+
+
+class OCGAndRoutingIntegrationTest(unittest.TestCase):
+    def setUp(self):
+        self._saved_env = {
+            k: os.environ.get(k)
+            for k in (
+                "OCG_BASE_URL",
+                "OCG_API_KEY",
+                "OCG_MODEL",
+                "OCG_RELAY_TOKEN",
+                "OCG_USER_AGENT",
+            )
+        }
+        self._saved_ha = {
+            k: getattr(HAManager, k)
+            for k in (
+                "_enabled",
+                "_initialized",
+                "_token",
+                "_base_url",
+                "_prefer_local_intents",
+                "_local_agent_id",
+                "_l2_mode",
+                "_fallback_to_ocg",
+                "_session_key",
+                "_default_agent_id",
+                "_agent_id",
+                "last_error_kind",
+            )
+        }
+        OCGClient.reset_session()
+
+    def tearDown(self):
+        asyncio.run(OCGClient.close())
+        OCGClient.reset_session()
+        for k, v in self._saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        for k, v in self._saved_ha.items():
+            setattr(HAManager, k, v)
+
+    def test_ocg_relay_headers_session_stability_and_l1_to_l2_escalation(self):
+        """End-to-end test against a real local mock DMIT VPS OCG relay + mock HA L1."""
+        observed_requests: list[dict] = []
+
+        async def _run():
+            async def handle_chat(request: web.Request):
+                # Enforce VPS relay token guard just like our Caddyfile
+                if request.headers.get("X-Relay-Token") != "vps-relay-secret":
+                    return web.Response(status=403, text="Forbidden")
+                body = await request.json()
+                observed_requests.append(
+                    {
+                        "auth": request.headers.get("Authorization"),
+                        "ua": request.headers.get("User-Agent"),
+                        "session": request.headers.get("x-opencode-session"),
+                        "model": body.get("model"),
+                        "messages": body.get("messages"),
+                    }
+                )
+                turn_idx = len(observed_requests)
+                return web.json_response(
+                    {
+                        "choices": [
+                            {
+                                "message": {
+                                    "content": f"**第{turn_idx}轮回复**：收到你的问题。"
+                                }
+                            }
+                        ]
+                    }
+                )
+
+            async def handle_models(request: web.Request):
+                if request.headers.get("X-Relay-Token") != "vps-relay-secret":
+                    return web.Response(status=403, text="Forbidden")
+                return web.json_response({"data": [{"id": "deepseek-v4.1-flash"}]})
+
+            app = web.Application()
+            app.router.add_post("/ocg/v1/chat/completions", handle_chat)
+            app.router.add_get("/ocg/v1/models", handle_models)
+            runner = web.AppRunner(app)
+            await runner.setup()
+            site = web.TCPSite(runner, "127.0.0.1", 0)
+            await site.start()
+            port = site._server.sockets[0].getsockname()[1]
+
+            try:
+                os.environ["OCG_BASE_URL"] = f"http://127.0.0.1:{port}/ocg/v1"
+                os.environ["OCG_API_KEY"] = "sk-ocg-test-key"
+                os.environ["OCG_MODEL"] = "deepseek-v4.1-flash"
+                os.environ["OCG_RELAY_TOKEN"] = "vps-relay-secret"
+                os.environ["OCG_USER_AGENT"] = "ha-xiaoai-gateway/1.0"
+
+                # Health check passes through mock VPS relay
+                ok, _ms, detail = await OCGClient.health_check()
+                self.assertTrue(ok, detail)
+
+                HAManager._enabled = True
+                HAManager._initialized = True
+                HAManager._token = "real-ha-token"
+                HAManager._prefer_local_intents = True
+                HAManager._local_agent_id = "conversation.home_assistant"
+                HAManager._l2_mode = "ocg_direct"
+                HAManager._fallback_to_ocg = True
+                HAManager._session_key = "room-main"
+
+                ha_calls: list[tuple[str, str]] = []
+
+                async def fake_ha_request(text, agent_id, conversation_id):
+                    ha_calls.append((agent_id, text))
+                    if "打开客厅灯" in text:
+                        return 200, {
+                            "response": {
+                                "response_type": "action_done",
+                                "speech": {"plain": {"speech": "已打开客厅灯"}},
+                            },
+                            "continue_conversation": False,
+                        }
+                    return 200, {
+                        "response": {
+                            "response_type": "error",
+                            "data": {"code": "no_intent_match"},
+                            "speech": {"plain": {"speech": "抱歉，我不明白"}},
+                        }
+                    }
+
+                with mock.patch.object(
+                    HAManager, "_request_conversation", new=fake_ha_request
+                ):
+                    # 1. L1 local intent hit -> should NOT call OCG at all
+                    r1, _ = await HAManager.process("打开客厅灯")
+                    self.assertEqual(r1, "已打开客厅灯")
+                    self.assertEqual(len(observed_requests), 0)
+
+                    # 2. L1 miss -> escalates cleanly to L2 OCG via mock VPS relay
+                    r2, cont2 = await HAManager.process("给我讲个冷笑话")
+                    self.assertEqual(r2, "第1轮回复：收到你的问题。")
+                    self.assertTrue(cont2)
+                    self.assertEqual(len(observed_requests), 1)
+
+                    # 3. Follow-up turn -> reuses identical x-opencode-session and carries history
+                    r3, _ = await HAManager.process("再来一个")
+                    self.assertEqual(r3, "第2轮回复：收到你的问题。")
+                    self.assertEqual(len(observed_requests), 2)
+
+                req1, req2 = observed_requests
+                self.assertEqual(req1["auth"], "Bearer sk-ocg-test-key")
+                self.assertEqual(req1["ua"], "ha-xiaoai-gateway/1.0")
+                self.assertTrue(req1["session"].startswith("xiaoai-"))
+                self.assertEqual(req1["session"], req2["session"])
+                self.assertEqual(req1["model"], "deepseek-v4.1-flash")
+                # Turn 2 messages should include system + turn1 user + turn1 assistant + turn2 user
+                self.assertEqual(len(req2["messages"]), 4)
+                self.assertEqual(req2["messages"][1]["content"], "给我讲个冷笑话")
+                self.assertEqual(req2["messages"][2]["content"], "第1轮回复：收到你的问题。")
+                self.assertEqual(req2["messages"][3]["content"], "再来一个")
+            finally:
+                await OCGClient.close()
+                await runner.cleanup()
+
+        asyncio.run(_run())
+
+    def test_standalone_ocg_works_without_ha_token(self):
+        """Verify OH2P -> Gateway -> OCG works even before HA is set up."""
+        async def _run():
+            HAManager._enabled = True
+            HAManager._initialized = True
+            HAManager._token = "YOUR_LONG_LIVED_ACCESS_TOKEN"
+            HAManager._prefer_local_intents = True
+            HAManager._l2_mode = "ocg_direct"
+            HAManager._fallback_to_ocg = True
+            os.environ["OCG_API_KEY"] = "sk-ocg-standalone"
+
+            with mock.patch.object(
+                OCGClient, "chat", new=mock.AsyncMock(return_value="你好，我在呢")
+            ) as mock_chat:
+                reply, cont = await HAManager.process("你好")
+                self.assertEqual(reply, "你好，我在呢")
+                self.assertTrue(cont)
+                mock_chat.assert_awaited_once()
+
+        asyncio.run(_run())
+
+
+if __name__ == "__main__":
+    unittest.main()
