@@ -115,6 +115,9 @@ class MainApp:
             asyncio.run_coroutine_threadsafe(
                 HAManager.verify_agent_routes(), self.loop
             )
+            asyncio.run_coroutine_threadsafe(
+                HAManager.prewarm_filler_cache(), self.loop
+            )
 
         # Start API Server if enabled
         if self._enable_api_server:

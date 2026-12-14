@@ -168,7 +168,8 @@ class OCGAndToolsTest(unittest.TestCase):
 
                 sys_msg = seen_payloads[0]["messages"][0]["content"]
                 self.assertIn("你叫辰辰", sys_msg)
-                self.assertIn("当前北京时间：", sys_msg)
+                self.assertIn("今日日期：", sys_msg)
+                self.assertRegex(seen_payloads[0]["messages"][-1]["content"], r"^\[\d{2}:\d{2}\] ")
                 self.assertIn('visible_to_user="false"', sys_msg)
                 self.assertIn('<tool_result source="system"', seen_payloads[1]["messages"][-1]["content"])
 
@@ -310,19 +311,23 @@ class OCGAndToolsTest(unittest.TestCase):
                 await asyncio.wait_for(ha_done.wait(), timeout=2.0)
                 self.assertEqual(set(ha_calls), {"turn_off:light.work", "turn_on:light.bed"})
 
-                # Thinking disabled + all 6 tools + static prefix cache ordering
+                # Thinking disabled + all 7 tools (incl. end_conversation) + static prefix cache ordering
                 req1 = observed[0]
                 self.assertEqual(req1["reasoning_effort"], "none")
                 self.assertEqual(req1["thinking"], {"type": "disabled"})
-                self.assertEqual(len(req1["tools"]), 6)
+                self.assertEqual(len(req1["tools"]), 7)
                 sys_p = req1["messages"][0]["content"]
                 self.assertLess(sys_p.index("<background_notes"), sys_p.index("<home_devices"))
                 self.assertLess(sys_p.index("<home_devices"), sys_p.index("<environment_context"))
                 self.assertLess(sys_p.index("<environment_context"), sys_p.index("<room_atmosphere"))
                 self.assertNotIn("说明：以上", sys_p)
 
-                # Turn 2 carries preserved assistant(tool_calls) -> tool trace
+                # Turn 2 carries preserved assistant(tool_calls) -> tool trace AND byte-identical frozen system prompt
                 await OCGClient.chat("把灯再调回去吧", session_key="cv")
+                self.assertEqual(
+                    observed[1]["messages"][0]["content"],
+                    observed[0]["messages"][0]["content"],
+                )
                 self.assertEqual(
                     [m["role"] for m in observed[1]["messages"]],
                     ["system", "user", "assistant", "tool", "tool", "assistant", "user"],
@@ -363,18 +368,24 @@ class OCGAndToolsTest(unittest.TestCase):
         # 2. Schema hygiene
         by_name = {t["function"]["name"]: t["function"] for t in LIVE_TOOLS_SCHEMA}
         self.assertNotIn("command", by_name["home_control"]["parameters"]["properties"])
+        self.assertIn("spoken_reply", by_name["home_control"]["parameters"]["properties"])
+        self.assertIn("area", by_name["home_control"]["parameters"]["properties"])
+        self.assertIn("end_conversation", by_name)
         self.assertLess(len(by_name["calendar_control"]["description"]), 100)
 
-        # 3. Room atmosphere snapshot & speech markdown stripping
+        # 3. Room atmosphere snapshot (no living-room light count leakage in summary) & markdown stripping
         atmo = _compute_room_atmosphere(
             [
                 ("卧室", "床头灯", "light.bedside", "off", "", "", "", "", "", "", ""),
+                ("客厅", "条形植物灯", "light.plant1", "on", "", "", "", "", "", "", ""),
                 ("客厅", "温度计", "sensor.temp", "23.4", "temperature", "°C", "", "", "", "", ""),
                 ("客厅", "湿度计", "sensor.hum", "84", "humidity", "%", "", "", "", "", ""),
             ]
         )
         self.assertEqual(atmo["bedroom_lights_on"], 0)
-        self.assertIn("广州偏潮湿", atmo["summary"])
+        self.assertEqual(atmo["living_lights_on"], 1)
+        self.assertNotIn("客厅亮着", atmo["summary"])
+        self.assertNotIn("23.4", atmo["summary"])
 
         spoken = sanitize_for_speech("好的！**客厅灯**开了。\n```json\n{}\n```\n看 [文档](https://a.b) 和 `id`。")
         self.assertNotIn("```", spoken)
@@ -389,6 +400,194 @@ class OCGAndToolsTest(unittest.TestCase):
         self.assertEqual(len(msgs_int), 2)
         self.assertEqual(msgs_int[0]["content"], "今晚不健身我一般周二练胸")
         self.assertIn("被打断", msgs_int[1]["content"])
+        OCGClient.reset_session()
+
+    def test_async_spoken_reply_end_conversation_and_scoped_get_states(self):
+        from core.services.llm import tools as tools_mod
+
+        # 1. Scoped home_control(get_states) filters by entity_id / area / domain
+        sample_entities = [
+            "[客厅] 条形植物灯 (light.plant1): on",
+            "[卧室] 床头灯 (light.bedside): off",
+            "[卧室] 工作灯 (light.desk): on",
+            "[客厅] 客厅温度计 (sensor.temp): 20.4°C",
+        ]
+
+        async def _check_scoped():
+            with mock.patch.object(HAManager, "_has_real_ha_token", return_value=True), \
+                 mock.patch.object(tools_mod, "_fetch_clean_ha_entities", return_value=(sample_entities, [], {})):
+                by_eid = json.loads(await tools_mod._run_home_control(None, {"action": "get_states", "entity_id": "light.bedside"}))
+                by_area = json.loads(await tools_mod._run_home_control(None, {"action": "get_states", "area": "卧室"}))
+                by_domain = json.loads(await tools_mod._run_home_control(None, {"action": "get_states", "domain": "sensor"}))
+                return by_eid, by_area, by_domain
+
+        by_eid, by_area, by_domain = asyncio.run(_check_scoped())
+        self.assertEqual(len(by_eid["devices"]), 1)
+        self.assertIn("light.bedside", by_eid["devices"][0])
+        self.assertEqual(len(by_area["devices"]), 2)
+        self.assertTrue(all("[卧室]" in d for d in by_area["devices"]))
+        self.assertEqual(len(by_domain["devices"]), 1)
+        self.assertIn("sensor.temp", by_domain["devices"][0])
+
+        # 1.5 call_service infers domain from entity_id prefix when model omits `domain`
+        posted: list[tuple[str, dict]] = []
+
+        class _FakeHAPostResp:
+            status = 200
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def text(self):
+                return "[]"
+
+        class _FakeHASess:
+            def post(self, url, json=None, **_kwargs):
+                posted.append((url, json or {}))
+                return _FakeHAPostResp()
+
+        async def _check_infer_domain():
+            with mock.patch.object(HAManager, "_has_real_ha_token", return_value=True):
+                raw = await tools_mod._run_home_control(
+                    _FakeHASess(),
+                    {
+                        "action": "call_service",
+                        "entity_id": "light.devcea_cn_857581770_ls2302_s_2_light",
+                        "service": "turn_off",
+                        "spoken_reply": "关啦。",
+                    },
+                )
+                return json.loads(raw)
+
+        inferred = asyncio.run(_check_infer_domain())
+        self.assertTrue(inferred["ok"])
+        self.assertTrue(posted[0][0].endswith("/api/services/light/turn_off"))
+        self.assertEqual(posted[0][1]["entity_id"], "light.devcea_cn_857581770_ls2302_s_2_light")
+
+        # 2. call_service with inline spoken_reply skips Round 2 & dispatches HA in background
+        OCGClient.reset_session()
+        bg_executed: list[tuple[str, str]] = []
+        emitted: list[str] = []
+
+        async def _fake_exec(_http, name, raw_args):
+            bg_executed.append((name, raw_args))
+            return '{"ok": true}'
+
+        class _FakeResp:
+            def __init__(self, status: int, body: dict):
+                self.status = status
+                self._body = body
+                self.headers = {"Content-Type": "application/json"}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *args):
+                return False
+
+            async def json(self):
+                return self._body
+
+        class _FakeHttp:
+            def __init__(self, resps):
+                self._resps = list(resps)
+                self.calls = []
+
+            def post(self, url, **kwargs):
+                self.calls.append((url, kwargs))
+                return self._resps.pop(0)
+
+        resp_act = _FakeResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_act",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "home_control",
+                                        "arguments": json.dumps(
+                                            {
+                                                "action": "call_service",
+                                                "domain": "light",
+                                                "service": "turn_off",
+                                                "entity_id": "light.desk",
+                                                "spoken_reply": "关好啦。",
+                                            },
+                                            ensure_ascii=False,
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+        # 3. end_conversation tool sets last_should_end=True and deduplicates spoken reply
+        resp_end = _FakeResp(
+            200,
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": "",
+                            "tool_calls": [
+                                {
+                                    "id": "call_end",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "end_conversation",
+                                        "arguments": json.dumps(
+                                            {"spoken_reply": "行，你去忙吧。"},
+                                            ensure_ascii=False,
+                                        ),
+                                    },
+                                }
+                            ],
+                        }
+                    }
+                ]
+            },
+        )
+        fake_http = _FakeHttp([resp_act, resp_end])
+
+        async def _run_turns():
+            with patched_env(
+                OCG_API_KEY="k",
+                OCG_BASE_URL="https://relay.example/v1",
+                OCG_STREAM_ENABLED="0",
+                OCG_TOOLS_ENABLED="1",
+                MEMORY_ENABLED="0",
+            ), mock.patch.object(OCGClient, "_get_http_session", return_value=fake_http), \
+               mock.patch.object(tools_mod, "execute_tool_call", side_effect=_fake_exec), \
+               mock.patch.object(tools_mod, "get_cached_home_directory", return_value="[卧室] 工作灯: light.desk"), \
+               mock.patch.object(tools_mod, "get_room_atmosphere", return_value={"summary": "傍晚居家时段"}):
+                r1 = await OCGClient.chat("把工作灯关了吧", session_key="s-proto", on_sentence=emitted.append)
+                end1 = OCGClient.last_should_end
+                await asyncio.sleep(0.02)
+                r2 = await OCGClient.chat("不用管了我去放歌了", session_key="s-proto", on_sentence=emitted.append)
+                end2 = OCGClient.last_should_end
+                ctx = OCGClient.get_recent_dialog_context("s-proto", limit=4)
+                return r1, end1, r2, end2, ctx
+
+        r1, end1, r2, end2, ctx = asyncio.run(_run_turns())
+        self.assertEqual(r1, "关好啦。")
+        self.assertFalse(end1)
+        self.assertEqual(len(bg_executed), 1)
+        self.assertEqual(bg_executed[0][0], "home_control")
+        self.assertEqual(r2, "行，你去忙吧。")
+        self.assertTrue(end2)
+        self.assertEqual(emitted, ["关好啦。", "行，你去忙吧。"])
+        self.assertEqual(len(fake_http.calls), 2)  # 1 request per turn, 0 Round 2!
+        self.assertGreaterEqual(len(ctx), 2)
         OCGClient.reset_session()
 
 

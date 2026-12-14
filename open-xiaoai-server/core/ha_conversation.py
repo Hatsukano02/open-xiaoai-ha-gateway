@@ -122,36 +122,6 @@ def is_backchannel_utterance(text: str) -> bool:
     return bool(_BACKCHANNEL_RE.match(cleaned))
 
 
-_CLOSING_FAREWELL_RE = re.compile(
-    r"(?:晚安|拜拜|白白|回见|明天见|明天聊|明早聊|回头聊|回头再聊|下次聊|下次再聊|改天聊"
-    r"|不聊了|先不聊了|不说了|先不说了|就聊到这|先聊到这"
-    r"|我睡了|先睡了|去睡了|我去睡了|我先睡了|去睡觉了|先睡觉了|睡觉去了|去睡觉|睡觉了|睡啦"
-    r"|先这样吧|就这样吧|没事了|没啥事了|没别的事了)"
-)
-_CLOSING_BLOCK_QUESTION_RE = re.compile(
-    r"(?:[？?]|多少|几度|几点|几号|星期几|周几|怎么|为啥|为什么|啥时候|什么时候|有没有|行不行|能不能|可以吗|吗$|呢$)"
-)
-_CLOSING_BLOCK_PAST_OR_NEG_RE = re.compile(
-    r"(?:昨晚|昨天|前天|平时|刚才睡|刚睡|已经睡|没说晚安|不说晚安|不睡了|还不睡|睡不着|睡了[一二两三四五六七八九十0-9半几])"
-)
-
-
-def should_end_after_reply(user_text: str) -> bool:
-    """Return True when the user explicitly closes the conversation (e.g. goodnight/sleep)
-    so the controller plays the natural LLM farewell reply and then silently stops listening."""
-    raw = (user_text or "").strip()
-    if not raw:
-        return False
-    cleaned = re.sub(r"[\s，。！、,.!~～]+", "", raw)
-    if not _CLOSING_FAREWELL_RE.search(cleaned):
-        return False
-    if _CLOSING_BLOCK_QUESTION_RE.search(raw) or _CLOSING_BLOCK_QUESTION_RE.search(cleaned):
-        return False
-    if _CLOSING_BLOCK_PAST_OR_NEG_RE.search(cleaned):
-        return False
-    return True
-
-
 def _compute_utterance_prosody(
     speech_bytes: bytes | None,
     text: str,
@@ -428,8 +398,24 @@ class HAAssistConversationController:
         else:
             prefix = self._pending_speech_prefix
             self._pending_speech_prefix = None
-            speech_bytes = await self._wait_for_speech(vad, initial_prefix=prefix)
+
+            from core.services.audio.asr.doubao_stream import DoubaoStreamingASR
+            from core.services.llm.ocg import OCGClient
+
+            session_key = getattr(self.backend, "_session_key", None) or "default"
+            dialog_ctx = OCGClient.get_recent_dialog_context(session_key, limit=4)
+            asr_session = DoubaoStreamingASR.create_session(dialog_ctx=dialog_ctx)
+            asr_started_ref = [False]
+
+            speech_bytes = await self._wait_for_speech(
+                vad,
+                initial_prefix=prefix,
+                asr_session=asr_session,
+                asr_started_ref=asr_started_ref,
+            )
             if speech_bytes is None:
+                if asr_session is not None:
+                    await asr_session.abort()
                 await self._discard_speculative_bundle()
                 return "timeout"
 
@@ -450,6 +436,8 @@ class HAAssistConversationController:
                 ):
                     adopted_spec = cand
                     text = adopted_spec["text"]
+                    if asr_session is not None:
+                        await asr_session.abort()
                     logger.info(
                         f"🚀 命中单分支微抢跑 (提前 {int((time.monotonic() - adopted_spec['started_at']) * 1000)}ms)",
                         module=self.LOG_MODULE,
@@ -458,10 +446,20 @@ class HAAssistConversationController:
                 else:
                     await self._cancel_spec_bundle(cand)
             if adopted_spec is None:
-                # 2. ASR: convert speech to text
-                from core.services.audio.asr import ASRService
+                # 2. Primary ASR: Doubao Seed-ASR 2.0 streaming (direct CN WS,
+                #    auto-fallback to local Sherpa-ONNX Paraformer on error/offline).
+                text: str | None = None
+                if asr_session is not None:
+                    if not asr_started_ref[0]:
+                        asr_session.start()
+                        asr_session.feed_pcm(speech_bytes)
+                    text = await asr_session.finish(timeout=4.5)
 
-                text = ASRService.asr(speech_bytes, sample_rate=16000)
+                if text is None:
+                    from core.services.audio.asr import ASRService
+
+                    text = await asyncio.to_thread(ASRService.asr, speech_bytes, 16000)
+
                 if not text:
                     logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
                     return "continue"
@@ -527,13 +525,19 @@ class HAAssistConversationController:
             first_chunk_ready = asyncio.Event()
             streamed_flag = [False]
 
-            def _on_sentence(chunk: str) -> None:
-                cleaned = (chunk or "").strip()
-                if not cleaned:
+            def _on_sentence(chunk) -> None:
+                if isinstance(chunk, str):
+                    cleaned = chunk.strip()
+                    if not cleaned:
+                        return
+                    streamed_flag[0] = True
+                    sentence_queue.put_nowait(cleaned)
+                    first_chunk_ready.set()
                     return
-                streamed_flag[0] = True
-                sentence_queue.put_nowait(cleaned)
-                first_chunk_ready.set()
+                if chunk is not None:
+                    streamed_flag[0] = True
+                    sentence_queue.put_nowait(chunk)
+                    first_chunk_ready.set()
 
             supports_streaming = (
                 "on_sentence" in inspect.signature(self.backend.send_with_status).parameters
@@ -603,11 +607,11 @@ class HAAssistConversationController:
                     )
                 except Exception:
                     pass
-            if not interrupted and should_end_after_reply(text):
+            if not interrupted and not continue_conv:
                 if not barge_in:
                     await self._start_recording()
                 logger.info(
-                    "🌙 明确道别完成，回复后静默结束收音",
+                    "🌙 对话自然结束，回复后静默收麦",
                     module=self.LOG_MODULE,
                 )
                 return "silent_exit"
@@ -641,11 +645,11 @@ class HAAssistConversationController:
             await self._stop_xiaoai_native_listening()
 
         interrupted = await self._play_tts(str(response), prosody=turn_prosody)
-        if not interrupted and should_end_after_reply(text):
+        if not interrupted and not continue_conv:
             if not barge_in:
                 await self._start_recording()
             logger.info(
-                "🌙 明确道别完成，回复后静默结束收音",
+                "🌙 对话自然结束，回复后静默收麦",
                 module=self.LOG_MODULE,
             )
             return "silent_exit"
@@ -765,8 +769,14 @@ class HAAssistConversationController:
         try:
             from core.ha import looks_like_home_intent
             from core.services.audio.asr import ASRService
+            from core.services.audio.asr.doubao_stream import doubao_asr_enabled
             from core.services.l0_router import match_l0_command
             from core.services.llm.tools import get_cached_room_atmosphere_sync
+
+            # When Doubao Streaming ASR 2.0 is primary, skip local-Paraformer speculative
+            # prefill so lower-accuracy local ASR text never races into OCG.
+            if doubao_asr_enabled():
+                return
 
             text = ASRService.asr(pcm_snapshot, sample_rate=16000)
             if generation != self._speech_generation:
@@ -795,13 +805,19 @@ class HAAssistConversationController:
             first_chunk_ready = asyncio.Event()
             streamed_flag = [False]
 
-            def _on_sentence(chunk: str) -> None:
-                cleaned = (chunk or "").strip()
-                if not cleaned:
+            def _on_sentence(chunk) -> None:
+                if isinstance(chunk, str):
+                    cleaned = chunk.strip()
+                    if not cleaned:
+                        return
+                    streamed_flag[0] = True
+                    sentence_queue.put_nowait(cleaned)
+                    first_chunk_ready.set()
                     return
-                streamed_flag[0] = True
-                sentence_queue.put_nowait(cleaned)
-                first_chunk_ready.set()
+                if chunk is not None:
+                    streamed_flag[0] = True
+                    sentence_queue.put_nowait(chunk)
+                    first_chunk_ready.set()
 
             supports_streaming = (
                 "on_sentence" in inspect.signature(self.backend.send_with_status).parameters
@@ -844,7 +860,11 @@ class HAAssistConversationController:
         self._loop.call_soon_threadsafe(_start_on_loop)
 
     async def _wait_for_speech(
-        self, vad, initial_prefix: bytes | None = None
+        self,
+        vad,
+        initial_prefix: bytes | None = None,
+        asr_session=None,
+        asr_started_ref: list[bool] | None = None,
     ) -> bytes | None:
         """Use VAD to detect speech and collect the complete utterance.
 
@@ -879,12 +899,27 @@ class HAAssistConversationController:
         original_on_speech = EventManager.on_speech
         original_on_silence = EventManager.on_silence
 
+        def _push_asr_chunk(pcm_chunk: bytes) -> None:
+            if asr_session is None or not pcm_chunk or self._loop is None:
+                return
+
+            def _enqueue() -> None:
+                if asr_started_ref is not None and not asr_started_ref[0]:
+                    asr_started_ref[0] = True
+                    asr_session.start()
+                elif asr_started_ref is None:
+                    asr_session.start()
+                asr_session.feed_pcm(pcm_chunk)
+
+            self._loop.call_soon_threadsafe(_enqueue)
+
         def _on_speech_hook(speech_buffer: bytes):
             """Voice detected — save initial buffer, start recording, wait for silence."""
             nonlocal is_recording, armed
             armed = True
             recording_frames.append(speech_buffer)
             is_recording = True
+            _push_asr_chunk(speech_buffer)
             logger.debug(
                 f"VAD speech detected, buffer size: {len(speech_buffer)}",
                 module=self.LOG_MODULE,
@@ -969,7 +1004,9 @@ class HAAssistConversationController:
         def _recording_speech_frame(frames):
             nonlocal trailing_silence_frames, smart_turn_checked, extra_patience_used
             if is_recording:
-                recording_frames.append(bytes(frames))
+                raw = bytes(frames)
+                recording_frames.append(raw)
+                _push_asr_chunk(raw)
                 if trailing_silence_frames > 0 or extra_patience_used > 0:
                     self._speech_generation += 1
                     trailing_silence_frames = 0
@@ -984,7 +1021,9 @@ class HAAssistConversationController:
         def _recording_silence_frame(frames):
             nonlocal trailing_silence_frames, smart_turn_checked
             if is_recording:
-                recording_frames.append(bytes(frames))
+                raw = bytes(frames)
+                recording_frames.append(raw)
+                _push_asr_chunk(raw)
                 trailing_silence_frames += 1
                 if (
                     smart_turn_ready
@@ -1015,6 +1054,7 @@ class HAAssistConversationController:
                 armed = True
                 is_recording = True
                 recording_frames.append(initial_prefix)
+                _push_asr_chunk(initial_prefix)
                 vad.resume("silence")
                 result = await asyncio.wait_for(
                     self._vad_future, timeout=self.timeout
@@ -1040,6 +1080,7 @@ class HAAssistConversationController:
                     armed = True
                     is_recording = True
                     recording_frames.append(settle_speech)
+                    _push_asr_chunk(settle_speech)
                     vad.resume("silence")
                     result = await asyncio.wait_for(
                         self._vad_future, timeout=self.timeout
@@ -1415,6 +1456,22 @@ class HAAssistConversationController:
                     break
                 if barge_in_state["triggered"]:
                     break
+                from core.services.tts.doubao_bidi import CachedPcmChunk
+
+                if isinstance(segment, CachedPcmChunk):
+                    last_played_text = segment.text
+                    if spoken_chunks is not None and segment.text:
+                        spoken_chunks.append(segment.text)
+                    _mark_playback_started()
+                    try:
+                        await open_xiaoai_server.play_pcm(
+                            segment.pcm,
+                            sample_rate=24000,
+                            playback_token=self._playback_token,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Cached PCM filler fallback failed: {exc}", module=self.LOG_MODULE)
+                    continue
                 last_played_text = segment
                 if spoken_chunks is not None:
                     spoken_chunks.append(segment)

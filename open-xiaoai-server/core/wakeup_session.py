@@ -209,8 +209,11 @@ class WakeupSessionManager:
             return None
 
         from core.services.audio.asr import ASRService
+        from core.services.audio.asr.doubao_stream import DoubaoStreamingASR
 
-        raw_text = await asyncio.to_thread(ASRService.asr, pcm, 16000)
+        raw_text = await DoubaoStreamingASR.transcribe_pcm(pcm, timeout=4.0)
+        if raw_text is None:
+            raw_text = await asyncio.to_thread(ASRService.asr, pcm, 16000)
         if not raw_text:
             return None
         cleaned = raw_text.strip()

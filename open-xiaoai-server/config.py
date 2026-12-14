@@ -214,7 +214,8 @@ APP_CONFIG = {
         "conversation_id": "",
         "language": "zh-CN",
         "input_mode": "local_asr",
-        "exit_keywords": ["退出", "停止", "再见", "没事了", "不打扰了", "退下吧", "先这样吧", "拜拜", "没叫你"],
+        # 仅保留硬紧急中止词；自然道别（晚安/再见/你先去吧/没事了等）交由 LLM end_conversation 裁决
+        "exit_keywords": ["退出", "停止", "退下吧", "没叫你"],
         "response_timeout": 60,
         "listen_settle_seconds": 0.2,
         "tts_speaker": os.environ.get("DOUBAO_TTS_VOICE", "multi_female_tuanzi_v3_uranus_bigtts"),

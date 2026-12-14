@@ -24,6 +24,7 @@ import base64
 import json
 import os
 import time
+from dataclasses import dataclass
 from typing import Any, Optional
 
 import aiohttp
@@ -31,6 +32,80 @@ import aiohttp
 from core.utils.logger import logger
 
 TTS3_WS_URL_PREFIX = "wss://voice.cn-beijing.volces.com/api/v3/text-to-speech"
+TTS3_HTTP_URL_PREFIX = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech"
+
+
+@dataclass(frozen=True)
+class CachedPcmChunk:
+    """Pre-synthesized 24kHz mono int16 PCM played inline on the active PcmStreamPlayer (0ms, bypasses WS buffering)."""
+
+    text: str
+    pcm: bytes
+
+
+async def synthesize_v3_pcm_bytes(
+    text: str,
+    *,
+    api_key: str,
+    speaker: str,
+    sample_rate: int = 24000,
+    speed: float = 1.0,
+    volume: float = 1.0,
+    instructions: list[str] | None = None,
+    timeout: float = 10.0,
+) -> Optional[bytes]:
+    """Silently synthesize a short phrase via Doubao TTS 3.0 HTTP streaming into raw PCM bytes (for cache prewarm)."""
+    cleaned = (text or "").strip()
+    if not cleaned or not api_key or not is_doubao_v3_voice(speaker):
+        return None
+    url = f"{TTS3_HTTP_URL_PREFIX}/{speaker}/streaming"
+    voice_settings: dict[str, Any] = {
+        "speed": max(0.5, min(2.0, float(speed))),
+        "volume": max(0.2, min(2.0, float(volume))),
+        "pitch": 0,
+    }
+    clean_ins = [s.strip() for s in (instructions or []) if s and s.strip()]
+    if clean_ins:
+        voice_settings["instructions"] = clean_ins
+    payload = {
+        "model_id": "doubao-seed-tts-3.0",
+        "text": cleaned,
+        "output_format": {"format": "pcm", "sample_rate": int(sample_rate)},
+        "voice_settings": voice_settings,
+        "enable_inline_tag": True,
+        "text_normalization": True,
+        "fidelity_boost": False,
+    }
+    try:
+        http = await DoubaoBidiSession._get_http_session()
+        async with http.post(
+            url,
+            json=payload,
+            headers={"X-Api-Key": api_key, "Content-Type": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            if resp.status != 200:
+                logger.debug(f"[TTS-Prewarm] HTTP {resp.status} for {cleaned!r}")
+                return None
+            chunks: list[bytes] = []
+            async for raw_line in resp.content:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                b64 = ev.get("audio") or ev.get("data") or ""
+                if b64:
+                    chunks.append(base64.b64decode(b64))
+            pcm = b"".join(chunks)
+            return pcm if pcm else None
+    except Exception as exc:
+        logger.debug(f"[TTS-Prewarm] Failed for {cleaned!r}: {exc}")
+        return None
 
 
 def is_doubao_v3_voice(speaker: str | None) -> bool:
@@ -226,7 +301,33 @@ class DoubaoBidiSession:
                     chunk = get_task.result()
                     if chunk is None:
                         break
-                    if chunk.strip():
+                    if isinstance(chunk, CachedPcmChunk):
+                        pcm = chunk.pcm
+                        if pcm:
+                            if self.audio_bytes == 0 and on_first_audio is not None:
+                                try:
+                                    on_first_audio()
+                                except Exception:
+                                    pass
+                            # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
+                            # track (0ms latency, zero WS buffering, full AEC3 barge-in!).
+                            step = 9600  # 200ms @ 24kHz int16 mono
+                            for off in range(0, len(pcm), step):
+                                if barge_in_event.is_set():
+                                    break
+                                seg = pcm[off : off + step]
+                                self.audio_bytes += len(seg)
+                                await player.push(seg)
+                            logger.info(
+                                f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
+                            )
+                            if on_chunk_sent is not None and chunk.text:
+                                try:
+                                    on_chunk_sent(chunk.text)
+                                except Exception:
+                                    pass
+                        continue
+                    if isinstance(chunk, str) and chunk.strip():
                         ok = await self.send_text(chunk)
                         if not ok:
                             break

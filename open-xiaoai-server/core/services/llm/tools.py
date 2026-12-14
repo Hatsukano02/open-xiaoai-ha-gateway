@@ -60,14 +60,11 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "get_weather",
-            "description": "查询指定城市或区域的实时天气、体感温度、湿度和未来3天预报（降雨概率、最高最低温）。查广州家里或上班地天气时请传“广州天河”或“广州生物岛”。",
+            "description": "查询指定城市或区域的实时天气与未来3天预报（广州家里传“广州天河”，上班地传“广州生物岛”）。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "location": {
-                        "type": "string",
-                        "description": "城市或区名，例如 广州天河、广州生物岛、北京",
-                    }
+                    "location": {"type": "string", "description": "城市或区名"},
                 },
                 "required": ["location"],
             },
@@ -77,14 +74,11 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "联网搜索最新信息、新闻、价格、地铁班次、门店、百科事实或任何不确定/有时效性的问题。",
+            "description": "联网搜索最新资讯、新闻、价格、门店、百科或时效性外部事实。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "简洁明确的中文或英文搜索关键词",
-                    }
+                    "query": {"type": "string", "description": "搜索关键词"},
                 },
                 "required": ["query"],
             },
@@ -94,26 +88,16 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "speaker_control",
-            "description": "直接控制当前音箱硬件的音量（调大、调小、设到指定百分比0-100）、静音、暂停或继续播放。当用户说声音太小、太大、听不清、提高音量、调到某百分比、静音或停一下时，必须调用此工具实际执行。",
+            "description": "控制当前音箱音量（0-100）、静音、暂停或继续播放；口头回应直接填 spoken_reply 同步播报。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "volume_up",
-                            "volume_down",
-                            "volume_set",
-                            "mute",
-                            "pause",
-                            "resume",
-                        ],
-                        "description": "音箱控制动作",
+                        "enum": ["volume_up", "volume_down", "volume_set", "mute", "pause", "resume"],
                     },
-                    "value": {
-                        "type": "integer",
-                        "description": "可选数值：volume_set 时为目标音量 0-100；volume_up/down 时为步进（默认 15）",
-                    },
+                    "value": {"type": "integer", "description": "volume_set 目标(0-100)或步进(默认15)"},
+                    "spoken_reply": {"type": "string", "description": "可选：同步播报的一句简短自然回应"},
                 },
                 "required": ["action"],
             },
@@ -123,36 +107,18 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "home_control",
-            "description": "查询或控制本地 Home Assistant 设备（客厅/卧室灯、开关、空调与温湿度）及同步米家变更。<home_devices> 已有目标 entity_id 时直接调 call_service，无需先查 get_states；多设备同轮并发调用，简短口头答应可直接写在当轮正文同步执行。",
+            "description": "查询或控制 Home Assistant 家电（灯、开关、空调、温湿度）。<home_devices> 已有 entity_id 时直接 call_service 并填 spoken_reply 同步播报执行；仅在对方要求控设备或光线温度不适时操作。get_states 尽量带 area/entity_id/domain 缩小范围。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["get_states", "call_service", "sync_devices"],
-                        "description": "get_states=查全屋实时开关状态与温湿度；call_service=精准控制单个或多个实体；sync_devices=米家增删改设备后增量同步",
-                    },
-                    "domain": {
-                        "type": "string",
-                        "description": "call_service 的域，如 light、switch、climate",
-                    },
-                    "service": {
-                        "type": "string",
-                        "description": "call_service 的服务，如 turn_on、turn_off、set_temperature、set_hvac_mode",
-                    },
-                    "entity_id": {
-                        "type": "string",
-                        "description": "单个目标实体 ID（来自 <home_devices> 或 get_states）",
-                    },
-                    "entity_ids": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "批量控制多个同域实体时的实体 ID 列表",
-                    },
-                    "service_data": {
-                        "type": "object",
-                        "description": "可选附加参数，如 {\"brightness_pct\": 30, \"color_temp_kelvin\": 2700}",
-                    },
+                    "action": {"type": "string", "enum": ["get_states", "call_service", "sync_devices"]},
+                    "area": {"type": "string", "description": "get_states 区域过滤（如 卧室、客厅）"},
+                    "domain": {"type": "string", "description": "设备域（light/switch/climate/sensor）"},
+                    "service": {"type": "string", "description": "服务名（turn_on/turn_off/set_temperature/set_hvac_mode）"},
+                    "entity_id": {"type": "string", "description": "单个实体 ID"},
+                    "entity_ids": {"type": "array", "items": {"type": "string"}, "description": "批量实体 ID"},
+                    "service_data": {"type": "object", "description": "附加参数（brightness_pct/color_temp_kelvin 等）"},
+                    "spoken_reply": {"type": "string", "description": "call_service 同步播报的一句简短自然回应"},
                 },
                 "required": ["action"],
             },
@@ -161,19 +127,27 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
-            "name": "recall_memory",
-            "description": "检索本地历史对话记录与长期记忆（毫秒级 SQLite FTS5 检索）。仅当用户提起过去聊过的事、旧习惯、之前提到的人/物/地点或需要回忆历史细节时调用；平时日常闲聊无需调用。",
+            "name": "end_conversation",
+            "description": "对方明确结束对话、道别、要去忙别的或让你先退下时调用；说完 spoken_reply 后静默收麦。",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "简洁核心的中文或英文回忆关键词，如 键盘、出差、感冒、猫",
-                    },
-                    "limit": {
-                        "type": "integer",
-                        "description": "返回条数上限（默认 5）",
-                    },
+                    "spoken_reply": {"type": "string", "description": "一句简短自然的告别回应"},
+                },
+                "required": ["spoken_reply"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "recall_memory",
+            "description": "按关键词检索本地历史对话与长期记忆；仅在需要回忆过去聊过的事或旧习惯时调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "核心检索关键词"},
+                    "limit": {"type": "integer", "description": "返回条数上限（默认 5）"},
                 },
                 "required": ["query"],
             },
@@ -183,69 +157,26 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_control",
-            "description": "查询与管理个人日历（企微工作会议只读；Apple iCloud 全部日历可读写，新增默认写「个人」）。查过去或特定关键词记录时直接传 query，日期可留空。",
+            "description": "查改个人日历（企微只读；iCloud 可读写，默认写「个人」）。查历史记录传 query，日期可留空。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": [
-                            "list_events",
-                            "list_calendars",
-                            "create_event",
-                            "update_event",
-                            "delete_event",
-                        ],
-                        "description": "list_events=查日程；list_calendars=看日历列表；create_event/update_event/delete_event=读写 iCloud 日程",
+                        "enum": ["list_events", "list_calendars", "create_event", "update_event", "delete_event"],
                     },
-                    "start_date": {
-                        "type": "string",
-                        "description": "list_events 开始日期（如 today、tomorrow、2026-12-01）；按 query 查过去记录时留空即可",
-                    },
-                    "end_date": {
-                        "type": "string",
-                        "description": "list_events 结束日期（可选，默认与 start_date 同一天），如 2026-12-20",
-                    },
-                    "calendar_name": {
-                        "type": "string",
-                        "description": "可选日历名过滤或写入目标，如 个人、工作、大麦、企微（create_event 默认写 个人）",
-                    },
-                    "query": {
-                        "type": "string",
-                        "description": "按关键词搜索日程（list_events 过滤，或 update_event / delete_event 定位目标日程）",
-                    },
-                    "uid": {
-                        "type": "string",
-                        "description": "精确日程 UID（来自 list_events 返回值，update_event / delete_event 优先传入）",
-                    },
-                    "date": {
-                        "type": "string",
-                        "description": "update_event / delete_event 辅助定位原日程日期，如 2026-12-15",
-                    },
-                    "summary": {
-                        "type": "string",
-                        "description": "create_event 的日程标题，或 update_event 的新标题",
-                    },
-                    "start_time": {
-                        "type": "string",
-                        "description": "create_event 开始时间或 update_event 新开始时间，格式 YYYY-MM-DD HH:MM（全天日程可传 YYYY-MM-DD）",
-                    },
-                    "end_time": {
-                        "type": "string",
-                        "description": "可选结束时间 YYYY-MM-DD HH:MM（create_event 不传默认 1 小时）",
-                    },
-                    "all_day": {
-                        "type": "boolean",
-                        "description": "是否全天日程（create_event 可选）",
-                    },
-                    "location": {
-                        "type": "string",
-                        "description": "可选地点",
-                    },
-                    "description": {
-                        "type": "string",
-                        "description": "可选备注",
-                    },
+                    "start_date": {"type": "string", "description": "开始日期（today/tomorrow/YYYY-MM-DD）"},
+                    "end_date": {"type": "string", "description": "结束日期（可选）"},
+                    "calendar_name": {"type": "string", "description": "日历名（如 个人、工作、企微）"},
+                    "query": {"type": "string", "description": "关键词过滤或定位目标日程"},
+                    "uid": {"type": "string", "description": "精确日程 UID"},
+                    "date": {"type": "string", "description": "改/删日程的原日期 YYYY-MM-DD"},
+                    "summary": {"type": "string", "description": "日程标题"},
+                    "start_time": {"type": "string", "description": "开始时间 YYYY-MM-DD HH:MM 或 YYYY-MM-DD"},
+                    "end_time": {"type": "string", "description": "可选结束时间"},
+                    "all_day": {"type": "boolean", "description": "是否全天"},
+                    "location": {"type": "string", "description": "地点"},
+                    "description": {"type": "string", "description": "备注"},
                 },
                 "required": ["action"],
             },
@@ -555,7 +486,7 @@ def _compute_room_atmosphere(
     if is_quiet_night:
         parts.append("深夜入睡静音期（卧室灯已全关）")
     elif is_late_night:
-        parts.append(f"深夜时段（卧室亮着：{'、'.join(bedroom_on) or '无'}）")
+        parts.append("深夜时段")
     elif 6 <= hour < 11:
         parts.append("早晨时段")
     elif 11 <= hour < 14:
@@ -564,18 +495,6 @@ def _compute_room_atmosphere(
         parts.append("下午时段")
     else:
         parts.append("傍晚居家时段")
-
-    if living_total > 0:
-        if living_on:
-            parts.append(f"客厅亮着 {len(living_on)} 盏灯")
-        else:
-            parts.append("客厅灯全关")
-
-    if temp_c is not None and humidity_pct is not None:
-        hum_note = "（广州偏潮湿）" if humidity_pct >= 80.0 else ""
-        parts.append(f"室内 {temp_c:.1f}°C / 湿度 {humidity_pct:.0f}%{hum_note}")
-    elif temp_c is not None:
-        parts.append(f"室内 {temp_c:.1f}°C")
 
     return {
         "hour": hour,
@@ -746,8 +665,38 @@ async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]
     if action == "get_states":
         try:
             summary, _, _ = await _fetch_clean_ha_entities(session)
-            logger.info(f"[Tools] home_control(get_states) -> {len(summary)} clean entities")
-            return json.dumps({"ok": True, "devices": summary}, ensure_ascii=False)
+            filter_area = str(args.get("area") or "").strip()
+            filter_domain = str(args.get("domain") or "").strip().lower()
+            filter_eids: set[str] = set()
+            if isinstance(args.get("entity_ids"), list):
+                filter_eids.update(str(x).strip() for x in args["entity_ids"] if str(x).strip())
+            single_eid = str(args.get("entity_id") or "").strip()
+            if single_eid:
+                filter_eids.add(single_eid)
+
+            filtered = summary
+            if filter_eids:
+                by_eid = [line for line in filtered if any(f"({eid})" in line for eid in filter_eids)]
+                if by_eid:
+                    filtered = by_eid
+            if filter_area and not filter_eids:
+                by_area = [line for line in filtered if f"[{filter_area}]" in line or filter_area in line]
+                if by_area:
+                    filtered = by_area
+            if filter_domain and not filter_eids:
+                by_domain = [line for line in filtered if f"({filter_domain}." in line]
+                if by_domain:
+                    filtered = by_domain
+
+            scope_tag = ""
+            if filter_eids:
+                scope_tag = f" entity_ids={sorted(filter_eids)}"
+            elif filter_area or filter_domain:
+                scope_tag = f" area={filter_area or '*'} domain={filter_domain or '*'}"
+            logger.info(
+                f"[Tools] home_control(get_states{scope_tag}) -> {len(filtered)}/{len(summary)} clean entities"
+            )
+            return json.dumps({"ok": True, "devices": filtered}, ensure_ascii=False)
         except Exception as exc:
             return json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False)
 
@@ -842,7 +791,20 @@ async def _run_home_control(session: aiohttp.ClientSession, args: dict[str, Any]
             target_ids = [str(x).strip() for x in raw_ids if str(x).strip()]
         if single_id and single_id not in target_ids:
             target_ids.append(single_id)
+        # Normalize `service="light.turn_on"` and infer `domain` from `entity_id` prefix
+        # so callers never fail when domain is omitted alongside an explicit entity_id.
+        if "." in service:
+            svc_domain, svc_name = service.split(".", 1)
+            if not domain:
+                domain = svc_domain.strip()
+            service = svc_name.strip()
+        if not domain and target_ids and "." in target_ids[0]:
+            domain = target_ids[0].split(".", 1)[0].strip()
         if not domain or not service or not target_ids:
+            logger.warning(
+                f"[Tools] home_control(call_service) rejected: domain={domain!r}, "
+                f"service={service!r}, target_ids={target_ids!r}"
+            )
             return json.dumps({"ok": False, "error": "call_service 缺少 domain/service/entity_id"}, ensure_ascii=False)
         payload = dict(args.get("service_data") or {})
         if domain == "light" and service == "turn_on":
@@ -919,6 +881,8 @@ async def execute_tool_call(
         return await _run_speaker_control(args)
     if name == "home_control":
         return await _run_home_control(session, args)
+    if name == "end_conversation":
+        return json.dumps({"ok": True, "end_conversation": True}, ensure_ascii=False)
     if name == "recall_memory":
         from core.services.llm.memory import get_memory_store
 

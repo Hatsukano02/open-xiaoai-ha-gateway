@@ -497,8 +497,58 @@ class HAManager:
 
         if reply:
             logger.info(f"[L1] Local intent matched ({local_agent}): {reply[:100]}")
-            return reply, bool(body.get("continue_conversation", False))
+            return reply, True
         return None
+
+    THINKING_FILLER_PHRASES: tuple[str, ...] = (
+        "嗯，我想想",
+        "我想想哈",
+        "让我想想",
+        "等下我看看",
+    )
+
+    @classmethod
+    async def prewarm_filler_cache(cls) -> int:
+        """Silently pre-synthesize thinking fillers into disk 24kHz PCM cache at startup."""
+        from core.services.tts.doubao_bidi import (
+            is_doubao_v3_voice,
+            synthesize_v3_pcm_bytes,
+        )
+
+        if os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() in (
+            "0", "false", "no", "off"
+        ):
+            return 0
+        api_key, speaker_id, speed, volume, instructions = cls._resolve_tts_runtime_params()
+        if (
+            not api_key
+            or api_key.startswith("YOUR_")
+            or api_key.startswith("replace-with-")
+            or not is_doubao_v3_voice(speaker_id)
+        ):
+            return 0
+        cache = cls._get_tts_cache()
+        warmed = 0
+        for phrase in cls.THINKING_FILLER_PHRASES:
+            if cache.get(phrase, speaker=speaker_id, sample_rate=24000):
+                continue
+            pcm = await synthesize_v3_pcm_bytes(
+                phrase,
+                api_key=api_key,
+                speaker=speaker_id,
+                sample_rate=24000,
+                speed=speed,
+                volume=volume,
+                instructions=instructions,
+            )
+            if pcm:
+                cache.put(phrase, speaker=speaker_id, pcm=pcm, sample_rate=24000)
+                warmed += 1
+        if warmed:
+            logger.info(
+                f"[TTS] Pre-warmed {warmed}/{len(cls.THINKING_FILLER_PHRASES)} thinking fillers into 24kHz PCM cache"
+            )
+        return warmed
 
     @classmethod
     async def _process_via_ocg(
@@ -507,6 +557,7 @@ class HAManager:
         """L2 direct OpenCode Go (OCG) path via DMIT VPS relay or direct endpoint."""
         import random
         from core.services.llm.ocg import OCGClient
+        from core.services.tts.doubao_bidi import CachedPcmChunk
 
         filler_enabled = os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() not in (
             "0", "false", "no", "off"
@@ -517,26 +568,39 @@ class HAManager:
             nonlocal filler_task
             if not filler_enabled:
                 return
-            phrases = (
-                "嗯？",
-                "唔。",
-                "我想想哈。",
-                "让我想想。",
-            )
-            phrase = random.choice(phrases)
+            phrases = cls.THINKING_FILLER_PHRASES
+            cache = cls._get_tts_cache()
+            _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
 
-            # In streaming mode, push the short filler onto the exact same FIFO
-            # sentence queue so it never collides with clause #1 and inherits
-            # full real-time WebRTC AEC3 barge-in!
+            # Prefer a phrase already warm in disk 24kHz PCM cache for guaranteed 0ms playback!
+            cached_candidates: list[tuple[str, bytes]] = []
+            for p in phrases:
+                pcm = cache.get(p, speaker=speaker_id, sample_rate=24000)
+                if pcm:
+                    cached_candidates.append((p, pcm))
+
+            # In streaming mode, push the pre-cached 24kHz PCM directly onto the SAME
+            # FIFO queue so DoubaoBidiSession writes it straight to PcmStreamPlayer (0ms,
+            # zero WS buffering, zero channel collision, full WebRTC AEC3 barge-in!).
             if on_sentence is not None:
-                try:
-                    on_sentence(phrase)
-                except Exception:
-                    pass
+                if cached_candidates:
+                    phrase, pcm = random.choice(cached_candidates)
+                    try:
+                        on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
+                    except Exception:
+                        pass
+                else:
+                    # Cache still cold: kick off background prewarm; skip sending tiny filler
+                    # into Doubao Bidi WS (which would buffer it for 2-3s until main text).
+                    try:
+                        asyncio.create_task(cls.prewarm_filler_cache())
+                    except Exception:
+                        pass
                 return
 
             if filler_task is not None:
                 return
+            phrase = random.choice(phrases)
 
             async def _play_filler() -> None:
                 try:
@@ -558,7 +622,7 @@ class HAManager:
             except Exception:
                 pass
         cls.last_error_kind = OCGClient.last_error_kind
-        return reply, True
+        return reply, (not OCGClient.last_should_end)
 
     @classmethod
     async def process(

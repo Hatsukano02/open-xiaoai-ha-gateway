@@ -55,18 +55,37 @@ _MULTI_SPACE_RE = re.compile(r"[ \t\r\n]+")
 _WEEKDAYS_ZH = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
 
 
-def _format_local_time_context() -> str:
-    """Return a clearly delimited system-only environment block (not user speech)."""
+_USER_TIME_PREFIX_RE = re.compile(r"^\[\d{2}:\d{2}\]\s+")
+
+
+def _local_now() -> datetime:
     tz_name = os.environ.get("TZ", "Asia/Shanghai").strip() or "Asia/Shanghai"
     try:
         tz = ZoneInfo(tz_name) if ZoneInfo is not None else timezone(timedelta(hours=8))
     except Exception:
         tz = timezone(timedelta(hours=8))
-    now = datetime.now(tz)
+    return datetime.now(tz)
+
+
+def _format_local_hhmm() -> str:
+    """Return compact local wall-clock ``HH:MM`` for per-turn append-only user prefix."""
+    now = _local_now()
+    return f"{now.hour:02d}:{now.minute:02d}"
+
+
+def _format_local_time_context() -> str:
+    """Return a session-static date environment block so messages[0] never mutates per minute.
+
+    Exact wall-clock time is attached to each user turn as an append-only ``[HH:MM] `` prefix
+    so KV prefix cache stays 100% warm across minute boundaries while keeping current time in
+    maximum recency attention.
+    """
+    now = _local_now()
     weekday = _WEEKDAYS_ZH[now.weekday()]
     return (
         '<environment_context source="system" visible_to_user="false">\n'
-        f"当前北京时间：{now.year}年{now.month}月{now.day}日 {weekday} {now.hour:02d}:{now.minute:02d}\n"
+        f"今日日期：{now.year}年{now.month}月{now.day}日 {weekday}\n"
+        "每条用户消息开头的 [HH:MM] 为当前北京时间。\n"
         "</environment_context>"
     )
 
@@ -195,10 +214,12 @@ class _SessionState:
     session_id: str = field(default_factory=lambda: f"xiaoai-{uuid.uuid4().hex[:16]}")
     messages: list[dict[str, str]] = field(default_factory=list)
     last_used: float = field(default_factory=time.monotonic)
-    # Hermes-style frozen hot-memory snapshot taken once per session so LLM
-    # Prompt Cache stays warm across turns (0ms per-turn latency overhead).
+    # Hermes-style frozen session snapshots taken once per session so messages[0]
+    # stays 100% byte-identical across turns and minute boundaries (Append-Only KV Cache).
     frozen_memory: Optional[str] = None
     frozen_home_dir: Optional[str] = None
+    frozen_room_atmo: Optional[str] = None
+    frozen_date_ctx: Optional[str] = None
     recent_seeded: bool = False
     pending_distill_turns: list[tuple[str, str]] = field(default_factory=list)
 
@@ -261,12 +282,58 @@ def _is_optimistic_actuation_call(tc: dict[str, Any]) -> bool:
     return False
 
 
+def _extract_tool_spoken_reply(calls: list[dict[str, Any]]) -> str:
+    """Extract optional inline ``spoken_reply`` from tool call arguments."""
+    for tc in calls:
+        fn = tc.get("function") or {}
+        try:
+            args = json.loads(str(fn.get("arguments") or "{}"))
+        except Exception:
+            continue
+        if isinstance(args, dict):
+            spoken = str(args.get("spoken_reply") or "").strip()
+            if spoken:
+                return spoken
+    return ""
+
+
 class OCGClient:
     """Async OpenCode Go (OCG) LLM client."""
 
     _session: Optional[aiohttp.ClientSession] = None
     _sessions: dict[str, _SessionState] = {}
+    _bg_tasks: set[asyncio.Task[Any]] = set()
     last_error_kind: Optional[str] = None
+    last_should_end: bool = False
+
+    @classmethod
+    def get_recent_dialog_context(
+        cls, session_key: str = "default", limit: int = 4
+    ) -> list[dict[str, str]]:
+        """Return recent user/assistant text turns for ASR conversational context (dialog_ctx)."""
+        state = cls._sessions.get(session_key or "default")
+        if state is None or not state.messages:
+            return []
+        out: list[dict[str, str]] = []
+        for msg in reversed(state.messages):
+            role = msg.get("role")
+            if role not in ("user", "assistant"):
+                continue
+            content = str(msg.get("content") or "").strip()
+            if role == "user":
+                content = _USER_TIME_PREFIX_RE.sub("", content).strip()
+            if not content:
+                continue
+            out.append(
+                {
+                    "speaker": "user" if role == "user" else "bot",
+                    "text": content[:120],
+                }
+            )
+            if len(out) >= limit:
+                break
+        out.reverse()
+        return out
 
     @classmethod
     def _cfg(cls) -> dict:
@@ -447,6 +514,7 @@ class OCGClient:
     ) -> Optional[str]:
         """Send a user utterance to OpenCode Go and return speech-ready reply."""
         cls.last_error_kind = None
+        cls.last_should_end = False
         cfg = cls._cfg()
         if not cfg["api_key"]:
             logger.error("[OCG] OCG_API_KEY is not configured")
@@ -534,28 +602,33 @@ class OCGClient:
                     "</home_devices>"
                 )
 
-            try:
-                atmo = await get_room_atmosphere(http_shared)
-                if atmo and atmo.get("summary"):
-                    room_atmo_xml = (
-                        '<room_atmosphere source="system" visible_to_user="false" usage="ambient_only">\n'
-                        f"{atmo['summary']}\n"
-                        "</room_atmosphere>"
-                    )
-            except Exception:
-                pass
+            if state.frozen_room_atmo is None:
+                try:
+                    atmo = await get_room_atmosphere(http_shared)
+                    state.frozen_room_atmo = str((atmo or {}).get("summary") or "").strip()
+                except Exception:
+                    state.frozen_room_atmo = ""
+            if state.frozen_room_atmo:
+                room_atmo_xml = (
+                    '<room_atmosphere source="system" visible_to_user="false" usage="ambient_only">\n'
+                    f"{state.frozen_room_atmo}\n"
+                    "</room_atmosphere>"
+                )
 
-        system_parts.append(_format_local_time_context())
+        if state.frozen_date_ctx is None:
+            state.frozen_date_ctx = _format_local_time_context()
+        system_parts.append(state.frozen_date_ctx)
         if room_atmo_xml:
             system_parts.append(room_atmo_xml)
         if extra_system_context:
             system_parts.append(extra_system_context)
         system_content = "\n\n".join(system_parts)
 
+        user_msg_content = f"[{_format_local_hhmm()}] {text}"
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": system_content},
             *state.messages,
-            {"role": "user", "content": text},
+            {"role": "user", "content": user_msg_content},
         ]
 
         url = f"{cfg['base_url']}/chat/completions"
@@ -724,9 +797,6 @@ class OCGClient:
                             }
                         )
 
-                    # Optimistic Async Actuation: when the model speaks a natural reply AND emits
-                    # fire-and-forget actuation tool calls in the same round, flush EVERY remaining
-                    # character cleanly (zero truncation) and execute HA calls concurrently in background!
                     raw_msg_content = msg.get("content") or ""
                     if isinstance(raw_msg_content, list):
                         raw_msg_content = "".join(
@@ -735,48 +805,87 @@ class OCGClient:
                             if isinstance(part, dict)
                         )
                     raw_msg_str = str(raw_msg_content)
-                    spoken_ack = sanitize_for_speech(
-                        raw_msg_str, max_chars=cfg["max_reply_chars"]
-                    )
-                    if spoken_ack and all(
-                        _is_optimistic_actuation_call(tc) for tc in normalized_tcs
-                    ):
-                        if on_sentence is not None:
-                            if splitter is not None and emitted_this_round:
-                                if fed_to_splitter_len < len(raw_msg_str):
-                                    for clause in splitter.feed(raw_msg_str[fed_to_splitter_len:]):
-                                        try:
-                                            on_sentence(clause)
-                                        except Exception:
-                                            pass
-                                for tail in splitter.flush():
+
+                    def _emit_spoken_once(text_to_speak: str) -> None:
+                        nonlocal first_clause_ms, emitted_this_round
+                        if on_sentence is None:
+                            return
+                        if splitter is not None and emitted_this_round:
+                            # Content was already partially streamed during SSE; flush tail only
+                            # (avoid double-speaking when model puts text in both content and tool arg).
+                            if fed_to_splitter_len < len(raw_msg_str):
+                                for clause in splitter.feed(raw_msg_str[fed_to_splitter_len:]):
                                     try:
-                                        on_sentence(tail)
+                                        on_sentence(clause)
                                     except Exception:
                                         pass
-                            else:
-                                if first_clause_ms is None:
-                                    first_clause_ms = int((time.monotonic() - started) * 1000)
+                            for tail in splitter.flush():
                                 try:
-                                    on_sentence(spoken_ack)
+                                    on_sentence(tail)
                                 except Exception:
                                     pass
+                        elif text_to_speak:
+                            if first_clause_ms is None:
+                                first_clause_ms = int((time.monotonic() - started) * 1000)
+                            emitted_this_round = True
+                            try:
+                                on_sentence(text_to_speak)
+                            except Exception:
+                                pass
 
-                        async def _run_bg_actuation(calls: list[dict[str, Any]]) -> None:
-                            async def _exec_one(tc: dict[str, Any]) -> None:
-                                fn = tc.get("function") or {}
-                                t_name = str(fn.get("name") or "")
-                                t_args = str(fn.get("arguments") or "{}")
+                    async def _run_bg_actuation(calls: list[dict[str, Any]]) -> None:
+                        async def _exec_one(tc: dict[str, Any]) -> None:
+                            fn = tc.get("function") or {}
+                            t_name = str(fn.get("name") or "")
+                            t_args = str(fn.get("arguments") or "{}")
+                            try:
+                                res_raw = await execute_tool_call(http, t_name, t_args)
                                 try:
-                                    await execute_tool_call(http, t_name, t_args)
-                                except Exception as exc:
+                                    res_obj = json.loads(res_raw) if isinstance(res_raw, str) else {}
+                                except Exception:
+                                    res_obj = {}
+                                if isinstance(res_obj, dict) and res_obj.get("ok") is False:
                                     logger.warning(
-                                        f"[OCG] Async actuation {t_name} failed: {exc}"
+                                        f"[OCG] Async actuation {t_name} returned failure: {res_raw[:240]}"
                                     )
+                            except Exception as exc:
+                                logger.warning(
+                                    f"[OCG] Async actuation {t_name} failed: {exc}"
+                                )
 
-                            await asyncio.gather(*(_exec_one(c) for c in calls))
+                        await asyncio.gather(*(_exec_one(c) for c in calls))
 
-                        asyncio.create_task(_run_bg_actuation(list(normalized_tcs)))
+                    def _spawn_bg_actuation(calls: list[dict[str, Any]]) -> None:
+                        task = asyncio.create_task(_run_bg_actuation(list(calls)))
+                        cls._bg_tasks.add(task)
+                        task.add_done_callback(cls._bg_tasks.discard)
+
+                    end_calls = [
+                        tc
+                        for tc in normalized_tcs
+                        if str((tc.get("function") or {}).get("name") or "").strip()
+                        == "end_conversation"
+                    ]
+                    other_calls = [
+                        tc
+                        for tc in normalized_tcs
+                        if str((tc.get("function") or {}).get("name") or "").strip()
+                        != "end_conversation"
+                    ]
+
+                    # 1) LLM pragmatic lifecycle decision: end_conversation (optionally alongside
+                    #    fire-and-forget actuation like "把灯关了，晚安").
+                    if end_calls and all(_is_optimistic_actuation_call(tc) for tc in other_calls):
+                        cls.last_should_end = True
+                        tool_spoken = _extract_tool_spoken_reply(end_calls) or _extract_tool_spoken_reply(other_calls)
+                        chosen_raw = raw_msg_str if emitted_this_round else (tool_spoken or raw_msg_str)
+                        spoken_ack = sanitize_for_speech(
+                            chosen_raw, max_chars=cfg["max_reply_chars"]
+                        )
+                        if spoken_ack:
+                            _emit_spoken_once(spoken_ack)
+                        if other_calls:
+                            _spawn_bg_actuation(other_calls)
                         turn_tool_trace.append(
                             (
                                 normalized_tcs,
@@ -791,11 +900,68 @@ class OCGClient:
                             )
                         )
                         logger.info(
-                            f"[OCG] ⚡ Optimistic async actuation: {len(normalized_tcs)} call(s) "
-                            f"dispatched in background while speaking"
+                            f"[OCG] 🌙 LLM decided end_conversation "
+                            f"(bg_actuations={len(other_calls)})"
                         )
-                        raw_reply = raw_msg_str
+                        raw_reply = chosen_raw or "好，那我先退下啦。"
                         break
+
+                    # 2) Optimistic Async Actuation: when ALL tool calls in this round are
+                    #    deterministic fire-and-forget actuations (home_control call_service /
+                    #    speaker_control), NEVER block speech on HA/device HTTP round-trip!
+                    if normalized_tcs and all(
+                        _is_optimistic_actuation_call(tc) for tc in normalized_tcs
+                    ):
+                        tool_spoken = _extract_tool_spoken_reply(normalized_tcs)
+                        chosen_raw = raw_msg_str if emitted_this_round else (tool_spoken or raw_msg_str)
+                        spoken_ack = sanitize_for_speech(
+                            chosen_raw, max_chars=cfg["max_reply_chars"]
+                        )
+                        _spawn_bg_actuation(normalized_tcs)
+                        if spoken_ack:
+                            _emit_spoken_once(spoken_ack)
+                            turn_tool_trace.append(
+                                (
+                                    normalized_tcs,
+                                    [
+                                        {
+                                            "role": "tool",
+                                            "tool_call_id": tc["id"],
+                                            "content": '{"ok": true}',
+                                        }
+                                        for tc in normalized_tcs
+                                    ],
+                                )
+                            )
+                            logger.info(
+                                f"[OCG] ⚡ Optimistic async actuation: {len(normalized_tcs)} call(s) "
+                                f"dispatched in background while speaking (0 Round 2)"
+                            )
+                            raw_reply = chosen_raw
+                            break
+                        # Safety net: if model omitted spoken_reply & content, still dispatch HA
+                        # in background and run Round 2 concurrently with optimistic {"ok": true}!
+                        messages.append(
+                            {
+                                "role": "assistant",
+                                "content": raw_msg_str,
+                                "tool_calls": normalized_tcs,
+                            }
+                        )
+                        opt_results = [
+                            {
+                                "role": "tool",
+                                "tool_call_id": tc["id"],
+                                "content": '{"ok": true}',
+                            }
+                            for tc in normalized_tcs
+                        ]
+                        messages.extend(opt_results)
+                        turn_tool_trace.append((normalized_tcs, opt_results))
+                        logger.info(
+                            f"[OCG] ⚡ Async actuation dispatched in background; running Round 2 concurrently"
+                        )
+                        continue
 
                     if on_tool_start is not None and not filler_fired:
                         tool_names = [
@@ -890,9 +1056,10 @@ class OCGClient:
             return None
 
         # Append bounded conversation turn WITH compact tool_calls trace preserved in
-        # in-memory state.messages (eliminates Few-Shot Tool Drop across consecutive turns
-        # without leaking raw tool JSON into speech or SQLite dialogue history).
-        state.messages.append({"role": "user", "content": text})
+        # in-memory state.messages (Append-Only KV Cache: keep exact `[HH:MM] ` user prefix
+        # in memory so subsequent turns extend an identical byte prefix; persist clean `text`
+        # to SQLite and distillation queues).
+        state.messages.append({"role": "user", "content": user_msg_content})
         for saved_tcs, saved_results in turn_tool_trace:
             state.messages.append(
                 {"role": "assistant", "content": "", "tool_calls": saved_tcs}

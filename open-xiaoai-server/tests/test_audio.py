@@ -239,6 +239,40 @@ class AudioPipelineTest(unittest.TestCase):
             self.assertFalse(should_run)
             self.assertIn("HA_ENABLE", reason)
 
+    def test_doubao_asr_sauc_codec_and_rms_normalization(self):
+        import gzip
+        import json
+        import struct
+        from core.services.audio.asr.doubao_stream import (
+            _build_init_payload,
+            _make_header,
+            normalize_pcm_chunk,
+            parse_sauc_response,
+        )
+
+        # 1. Binary SAUC v3 response decoding (gzipped JSON with positive/last seq)
+        body = gzip.compress(json.dumps({"result": {"text": "把工作灯关了吧。"}}).encode("utf-8"))
+        frame = _make_header(0x09, 0x03, 0x01, 0x01) + struct.pack(">iI", -5, len(body)) + body
+        parsed = parse_sauc_response(frame)
+        self.assertTrue(parsed["is_last"])
+        self.assertEqual(parsed["msg"]["result"]["text"], "把工作灯关了吧。")
+
+        # 2. Gentle RMS normalization lifts quiet speech without amplifying silence or clipping loud speech
+        silence = (np.ones(1600, dtype=np.int16) * 20).tobytes()
+        self.assertEqual(normalize_pcm_chunk(silence), silence)
+
+        quiet = (np.ones(1600, dtype=np.int16) * 400).tobytes()
+        boosted = np.frombuffer(normalize_pcm_chunk(quiet), dtype=np.int16)
+        self.assertGreater(float(np.sqrt(np.mean(boosted.astype(np.float32) ** 2))), 800.0)
+
+        loud = (np.ones(1600, dtype=np.int16) * 4000).tobytes()
+        self.assertEqual(normalize_pcm_chunk(loud), loud)
+
+        # 3. Dialog context payload construction
+        init = _build_init_payload(dialog_ctx=[{"speaker": "user", "text": "DeepSeek V4.1 Flash"}])
+        self.assertIn("corpus", init["request"])
+        self.assertIn("DeepSeek V4.1 Flash", init["request"]["corpus"]["context"])
+
 
 if __name__ == "__main__":
     unittest.main()

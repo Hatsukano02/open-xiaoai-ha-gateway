@@ -73,6 +73,88 @@ class TTSAndSpeakerTest(unittest.TestCase):
                 fake_xiaoai.call_remote.assert_any_await("airplay_duck", {"percent": 20}, timeout=3000)
                 self.assertEqual(fake_xiaoai.call_remote.await_count, 2)
 
+    def test_bidi_tts_inline_cached_pcm_filler_bypasses_ws_buffering(self):
+        import base64
+        import json
+        from core.services.tts.doubao_bidi import CachedPcmChunk, DoubaoBidiSession
+
+        pushed: list[bytes] = []
+        sent_ws_json: list[dict] = []
+        first_audio_called = [0]
+
+        class _FakePlayer:
+            def __init__(self, sample_rate, playback_token):
+                self.closed = False
+                self.finished = False
+
+            async def push(self, data: bytes):
+                pushed.append(data)
+
+            def close_input(self):
+                self.closed = True
+
+            async def finish(self):
+                self.finished = True
+
+        class _FakeWS:
+            closed = False
+
+            def __init__(self):
+                self._incoming = asyncio.Queue()
+
+            async def send_json(self, obj):
+                sent_ws_json.append(obj)
+                if obj.get("event") == "text":
+                    await self._incoming.put(
+                        types.SimpleNamespace(
+                            type=1,  # aiohttp.WSMsgType.TEXT
+                            data=json.dumps({"event": "audio", "audio": base64.b64encode(b"\xAA\xBB" * 50).decode()}),
+                        )
+                    )
+                elif obj.get("event") == "close":
+                    await self._incoming.put(
+                        types.SimpleNamespace(type=1, data=json.dumps({"event": "final"}))
+                    )
+
+            async def receive(self):
+                return await self._incoming.get()
+
+            async def close(self):
+                self.closed = True
+
+        async def _run():
+            sess = DoubaoBidiSession(api_key="k", speaker="multi_female_tuanzi_v3_uranus_bigtts")
+            sess._ws = _FakeWS()
+            sess._ready_ok = True
+            sess._ready_event.set()
+            sess._connect_task = asyncio.create_task(asyncio.sleep(0))
+
+            q: asyncio.Queue = asyncio.Queue()
+            filler_pcm = b"\x11\x22" * 100
+            q.put_nowait(CachedPcmChunk(text="嗯，我想想", pcm=filler_pcm))
+            q.put_nowait("正文回复。")
+            q.put_nowait(None)
+
+            barge = asyncio.Event()
+            fake_native = types.SimpleNamespace(PcmStreamPlayer=_FakePlayer)
+            with mock.patch.dict(sys.modules, {"open_xiaoai_server": fake_native}):
+                ok = await sess.stream_to_player(
+                    q,
+                    playback_token=7,
+                    barge_in_event=barge,
+                    on_first_audio=lambda: first_audio_called.__setitem__(0, first_audio_called[0] + 1),
+                )
+            return ok
+
+        ok = asyncio.run(_run())
+        self.assertTrue(ok)
+        self.assertEqual(first_audio_called[0], 1)
+        # Cached filler PCM pushed first directly to player; ONLY main text sent to Doubao WS!
+        self.assertEqual(pushed[0], b"\x11\x22" * 100)
+        self.assertEqual(pushed[1], b"\xAA\xBB" * 50)
+        ws_texts = [m["content"] for m in sent_ws_json if m.get("event") == "text"]
+        self.assertEqual(ws_texts, ["正文回复。"])
+
 
 if __name__ == "__main__":
     unittest.main()

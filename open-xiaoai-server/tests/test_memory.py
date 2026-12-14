@@ -158,10 +158,9 @@ class MemorySystemTest(unittest.TestCase):
                 store.log_turn("prev-live", "刚才去倒水了", "倒了冰水吗")
                 await OCGClient.chat("你刚才怎么不问我", session_key="new-sess")
                 roles_contents = [(m["role"], m["content"]) for m in seen_msgs[0][1:]]
-                self.assertEqual(
-                    roles_contents,
-                    [("user", "刚才去倒水了"), ("assistant", "倒了冰水吗"), ("user", "你刚才怎么不问我")],
-                )
+                self.assertEqual(roles_contents[:2], [("user", "刚才去倒水了"), ("assistant", "倒了冰水吗")])
+                self.assertEqual(roles_contents[2][0], "user")
+                self.assertRegex(roles_contents[2][1], r"^\[\d{2}:\d{2}\] 你刚才怎么不问我$")
 
                 await OCGClient.distill_session("new-sess")
                 self.assertIn("你刚才怎么不问我", distill_inputs[0])

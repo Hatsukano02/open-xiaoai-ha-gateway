@@ -8,7 +8,6 @@ from unittest import mock
 import tests._helpers  # noqa: F401 - ensures project root on sys.path
 
 from core.ha import HAManager, _is_invalid_agent_error, looks_like_home_intent
-from core.ha_conversation import should_end_after_reply
 from core.services.l0_router import match_l0_command
 from core.utils.config import ConfigManager
 
@@ -40,11 +39,12 @@ class RoutingAndFarewellTest(unittest.TestCase):
         for chat_q in ("刚才吃了一点锌镁片助眠", "今天好累呀", "明天上午有什么会", "广州明天会下雨吗"):
             self.assertFalse(looks_like_home_intent(chat_q), chat_q)
 
-    def test_explicit_farewell_silent_exit_guards(self):
-        for phrase in ("算了不聊了我先去睡了", "把卧室灯关了吧，晚安", "晚安啦", "拜拜", "先这样吧", "没事了", "明天聊"):
-            self.assertTrue(should_end_after_reply(phrase), phrase)
-        for phrase in ("昨晚我睡了五个小时好困", "我睡不着呀", "你昨晚怎么没跟我说晚安", "我现在还不睡了", "行吧我睡了，对了明天早上有会吗", ""):
-            self.assertFalse(should_end_after_reply(phrase), phrase)
+    def test_hard_exit_keywords_exclude_social_farewells(self):
+        exit_kws = ConfigManager.instance().get_app_config("ha.exit_keywords", [])
+        for hard in ("退出", "停止", "退下吧"):
+            self.assertIn(hard, exit_kws)
+        for social in ("再见", "拜拜", "没事了", "晚安"):
+            self.assertNotIn(social, exit_kws)
 
 
 class HASessionStateTest(unittest.TestCase):
