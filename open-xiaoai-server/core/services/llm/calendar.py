@@ -203,6 +203,58 @@ class CalendarInfo:
     last_sync_ts: float = 0.0
 
 
+_CALENDAR_SYNONYM_GROUPS: tuple[frozenset[str], ...] = (
+    frozenset({"浇水", "泡水", "补水", "淋水"}),
+    frozenset({"施肥", "花1", "花2", "海藻", "花肥"}),
+)
+
+
+def _split_calendar_query_groups(query_l: str) -> list[tuple[str, ...]]:
+    """Split a calendar query into token groups with domain synonym expansion."""
+    raw_parts = [p for p in re.split(r"[\s,，、·/|]+", query_l) if p]
+    tokens: list[str] = []
+    for part in raw_parts:
+        # Handle glued CJK phrases like "鹿王浇水" -> ["鹿王", "浇水"]
+        matched_syn = ""
+        for grp in _CALENDAR_SYNONYM_GROUPS:
+            for term in grp:
+                if len(part) > len(term) and part.endswith(term):
+                    matched_syn = term
+                    break
+            if matched_syn:
+                break
+        if matched_syn:
+            prefix = part[: -len(matched_syn)].strip()
+            if prefix:
+                tokens.append(prefix)
+            tokens.append(matched_syn)
+        else:
+            tokens.append(part)
+
+    groups: list[tuple[str, ...]] = []
+    for tok in tokens:
+        expanded: tuple[str, ...] = (tok,)
+        for grp in _CALENDAR_SYNONYM_GROUPS:
+            if tok in grp:
+                expanded = tuple(sorted(grp))
+                break
+        groups.append(expanded)
+    return groups
+
+
+def _matches_calendar_query(haystack_l: str, query_l: str, *, relaxed: bool = False) -> bool:
+    if not query_l:
+        return True
+    if query_l in haystack_l:
+        return True
+    if not relaxed:
+        return False
+    groups = _split_calendar_query_groups(query_l)
+    if not groups:
+        return True
+    return all(any(term in haystack_l for term in grp) for grp in groups)
+
+
 class CalendarManager:
     """Multi-account async CalDAV manager backed by SQLite incremental cache."""
 
@@ -679,6 +731,7 @@ class CalendarManager:
         *,
         calendar_filter: str = "",
         query: str = "",
+        relaxed: bool = False,
     ) -> list[dict[str, Any]]:
         cals = self._load_calendars()
         cal_filter_l = (calendar_filter or "").strip().lower()
@@ -713,12 +766,12 @@ class CalendarManager:
                             continue
                         loc = _clean_location(str(comp.get("location") or ""))
                         desc = str(comp.get("description") or "").strip()
-                        if query_l and (
-                            query_l not in summary.lower()
-                            and query_l not in loc.lower()
-                            and query_l not in desc.lower()
-                        ):
-                            continue
+                        if query_l:
+                            haystack_l = f"{summary}\n{loc}\n{desc}".lower()
+                            if not _matches_calendar_query(
+                                haystack_l, query_l, relaxed=relaxed
+                            ):
+                                continue
                         dtstart_prop = comp.get("dtstart")
                         if not dtstart_prop:
                             continue
@@ -809,9 +862,21 @@ class CalendarManager:
             end_dt,
             calendar_filter=calendar_name,
             query=query_clean,
+            relaxed=False,
         )
-        # Smart fallback: if keyword search in a future-only window found 0 results,
-        # automatically widen backward 90 days so "when did I last water plants?" always succeeds.
+        # Smart fallback 1: retry with token-split & domain synonym relaxation
+        # (e.g., "鹿王浇水" or "浇水" matches "鹿王 泡水·花1") within the same range.
+        if query_clean and not raw_events:
+            raw_events = await asyncio.to_thread(
+                self._expand_cached_events,
+                start_dt,
+                end_dt,
+                calendar_filter=calendar_name,
+                query=query_clean,
+                relaxed=True,
+            )
+        # Smart fallback 2: if keyword search in a future-only or narrow window found 0 results,
+        # automatically widen to ±90 days so "when did I last water plants?" always succeeds.
         if query_clean and not raw_events and start_dt.date() >= now.date():
             wider_start = datetime.combine(now.date() - timedelta(days=90), dt_time(0, 0, 0), tzinfo=_LOCAL_TZ)
             wider_end = max(end_dt, datetime.combine(now.date() + timedelta(days=90), dt_time(23, 59, 59), tzinfo=_LOCAL_TZ))
@@ -821,7 +886,17 @@ class CalendarManager:
                 wider_end,
                 calendar_filter=calendar_name,
                 query=query_clean,
+                relaxed=False,
             )
+            if not raw_events:
+                raw_events = await asyncio.to_thread(
+                    self._expand_cached_events,
+                    wider_start,
+                    wider_end,
+                    calendar_filter=calendar_name,
+                    query=query_clean,
+                    relaxed=True,
+                )
             if raw_events:
                 start_dt, end_dt = wider_start, wider_end
         # When a historical search returns >40 events, keep the 40 most recent ones

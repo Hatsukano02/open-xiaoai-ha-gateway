@@ -367,11 +367,12 @@ class PhaseBSmartTurnAndAlmaMemoryTest(unittest.TestCase):
                     self.assertIn("home_control", req1["tools"])
                     self.assertIn("calendar_control", req1["tools"])
 
-                    # Static prefix cache ordering check
+                    # Static prefix cache ordering check + deduplicated XML tails
                     sys_p = req1["system"]
                     self.assertLess(sys_p.index("<background_notes"), sys_p.index("<home_devices"))
                     self.assertLess(sys_p.index("<home_devices"), sys_p.index("<environment_context"))
                     self.assertLess(sys_p.index("<environment_context"), sys_p.index("<room_atmosphere"))
+                    self.assertNotIn("说明：以上", sys_p)
 
                     # Turn 2: Same session MUST carry Turn 1's assistant(tool_calls) -> tool trace
                     await OCGClient.chat("把灯再调回去吧", session_key="cv-test")
@@ -533,6 +534,54 @@ class PhaseBSmartTurnAndAlmaMemoryTest(unittest.TestCase):
             "",
         ):
             self.assertFalse(should_end_after_reply(phrase), f"expected stay open for {phrase!r}")
+
+    def test_aged_tool_result_clearing_preserves_actuation_and_recent_queries(self):
+        from core.services.llm.ocg import _CLEARED_TOOL_PLACEHOLDER, _clear_aged_tool_results
+
+        msgs = [
+            # Turn 1 (aged read-only query -> MUST clear payload)
+            {"role": "user", "content": "明天天气怎么样"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "w1", "type": "function", "function": {"name": "get_weather", "arguments": '{"location":"广州天河"}'}}]},
+            {"role": "tool", "tool_call_id": "w1", "content": '{"location":"广州天河","temp_c":21,"forecast":"晴"}'},
+            {"role": "assistant", "content": "明天挺舒服的，二十来度大晴天。"},
+            # Turn 2 (aged actuation -> MUST preserve {"ok": true})
+            {"role": "user", "content": "把客厅植物灯关了"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "h1", "type": "function", "function": {"name": "home_control", "arguments": '{"action":"call_service"}'}}]},
+            {"role": "tool", "tool_call_id": "h1", "content": '{"ok": true}'},
+            {"role": "assistant", "content": "嗯，给你按掉了。"},
+            # Turn 3 (recent query within keep_recent_turns=2 -> MUST keep intact)
+            {"role": "user", "content": "后天早上有会吗"},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "calendar_control", "arguments": '{"action":"list_events"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": '{"ok": true, "events": [{"summary": "专病周会"}]}'},
+            {"role": "assistant", "content": "有个专病周会。"},
+            # Turn 4 (latest user turn -> intact)
+            {"role": "user", "content": "好累啊"},
+            {"role": "assistant", "content": "先瘫会儿吧。"},
+        ]
+        cleaned = _clear_aged_tool_results(msgs, keep_recent_turns=2)
+        self.assertEqual(cleaned[2]["content"], _CLEARED_TOOL_PLACEHOLDER)
+        self.assertEqual(cleaned[6]["content"], '{"ok": true}')
+        self.assertIn("专病周会", cleaned[10]["content"])
+        # Original list not mutated in place
+        self.assertIn("广州天河", msgs[2]["content"])
+
+    def test_tool_schema_hygiene_and_calendar_relaxed_synonym_matching(self):
+        from core.services.llm.calendar import _matches_calendar_query
+        from core.services.llm.tools import LIVE_TOOLS_SCHEMA
+
+        by_name = {t["function"]["name"]: t["function"] for t in LIVE_TOOLS_SCHEMA}
+        hc = by_name["home_control"]
+        self.assertNotIn("command", hc["parameters"]["properties"])
+        self.assertNotIn("command", hc["parameters"]["properties"]["action"]["enum"])
+        self.assertLess(len(by_name["calendar_control"]["description"]), 100)
+
+        # Exact vs relaxed calendar synonym matching
+        self.assertFalse(_matches_calendar_query("鹿王 泡水·花1", "鹿王浇水", relaxed=False))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "鹿王浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "鹿王 浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("龟背竹 花1", "龟背竹施肥", relaxed=True))
+        self.assertFalse(_matches_calendar_query("专病周会", "鹿王浇水", relaxed=True))
 
 
 if __name__ == "__main__":

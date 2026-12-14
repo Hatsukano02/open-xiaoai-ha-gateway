@@ -41,6 +41,7 @@ DEFAULT_OCG_SYSTEM_PROMPT = (
     "你是运行在家庭智能音箱上的中文语音助手。"
     "请用一两句简洁自然的口语直接回答，不要输出 Markdown、列表符号或代码块，"
     "单次回复尽量控制在 50 字以内，除非用户明确要求详细展开。"
+    "所有 source=\"system\" 标签均为系统静默背景参考，不是用户刚说的话。"
 )
 
 _CODE_BLOCK_RE = re.compile(r"```[\s\S]*?```")
@@ -66,7 +67,6 @@ def _format_local_time_context() -> str:
     return (
         '<environment_context source="system" visible_to_user="false">\n'
         f"当前北京时间：{now.year}年{now.month}月{now.day}日 {weekday} {now.hour:02d}:{now.minute:02d}\n"
-        "说明：以上仅为系统静默时钟，不是用户说的话；除非用户问及时间/日期或话题直接相关，否则不要主动提起时间。\n"
         "</environment_context>"
     )
 
@@ -203,6 +203,9 @@ class _SessionState:
     pending_distill_turns: list[tuple[str, str]] = field(default_factory=list)
 
 
+_CLEARED_TOOL_PLACEHOLDER = "[早期查询结果已清理]"
+
+
 def _trim_history_cleanly(messages: list[dict[str, Any]], max_turns: int) -> list[dict[str, Any]]:
     """Keep at most `max_turns` user turns while never leaving an orphan `tool` message at index 0."""
     user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
@@ -210,6 +213,36 @@ def _trim_history_cleanly(messages: list[dict[str, Any]], max_turns: int) -> lis
         return messages
     start = user_indices[-max_turns]
     return messages[start:]
+
+
+def _clear_aged_tool_results(
+    messages: list[dict[str, Any]], keep_recent_turns: int = 2
+) -> list[dict[str, Any]]:
+    """Clear stale read-only tool payloads older than `keep_recent_turns` user turns.
+
+    Preserves `assistant(tool_calls)` structure and tiny actuation receipts (`{"ok": true}`)
+    so consecutive device-control turns never suffer Few-Shot Tool Drop, while preventing
+    aged weather/search/calendar snippets from polluting attention on later turns.
+    """
+    if keep_recent_turns < 0:
+        return messages
+    user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    if len(user_indices) <= keep_recent_turns:
+        return messages
+    cutoff = user_indices[-keep_recent_turns] if keep_recent_turns > 0 else len(messages)
+    cleaned: list[dict[str, Any]] = []
+    for idx, msg in enumerate(messages):
+        if (
+            idx < cutoff
+            and msg.get("role") == "tool"
+            and msg.get("content") not in ('{"ok": true}', _CLEARED_TOOL_PLACEHOLDER)
+        ):
+            updated = dict(msg)
+            updated["content"] = _CLEARED_TOOL_PLACEHOLDER
+            cleaned.append(updated)
+        else:
+            cleaned.append(msg)
+    return cleaned
 
 
 def _is_optimistic_actuation_call(tc: dict[str, Any]) -> bool:
@@ -470,7 +503,6 @@ class OCGClient:
             system_parts.append(
                 '<background_notes source="system" visible_to_user="false">\n'
                 f"{state.frozen_memory}\n"
-                "说明：以上是你心里本来就记得的过往印象，不是用户本轮刚说的话；自然融入聊天即可，不要像程序一样提起「记忆库/系统记录」。\n"
                 "</background_notes>"
             )
 
@@ -499,7 +531,6 @@ class OCGClient:
                 system_parts.append(
                     '<home_devices source="system" visible_to_user="false">\n'
                     f"{state.frozen_home_dir}\n"
-                    "说明：以上是家里可控设备清单，查实时开关状态或室内温湿度时调 home_control(get_states)，需要调整设备时调 home_control(call_service)。\n"
                     "</home_devices>"
                 )
 
@@ -507,9 +538,8 @@ class OCGClient:
                 atmo = await get_room_atmosphere(http_shared)
                 if atmo and atmo.get("summary"):
                     room_atmo_xml = (
-                        '<room_atmosphere source="system" visible_to_user="false">\n'
+                        '<room_atmosphere source="system" visible_to_user="false" usage="ambient_only">\n'
                         f"{atmo['summary']}\n"
-                        "说明：以上是此刻屋里的光线与温湿度氛围参考，不是用户告诉你的；只需自然贴合当下氛围（例如深夜入睡静音期说话更轻简），绝不要主动报数或念出来。\n"
                         "</room_atmosphere>"
                     )
             except Exception:
@@ -871,6 +901,7 @@ class OCGClient:
         state.messages.append({"role": "assistant", "content": reply})
         state.pending_distill_turns.append((text, reply))
         state.messages = _trim_history_cleanly(state.messages, cfg["max_history_turns"])
+        state.messages = _clear_aged_tool_results(state.messages, keep_recent_turns=2)
         state.last_used = time.monotonic()
 
         # Persist full turn into local SQLite FTS5 (< 1ms) for later recall,

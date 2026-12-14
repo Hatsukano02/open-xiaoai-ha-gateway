@@ -123,39 +123,35 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "home_control",
-            "description": "通过本地 Home Assistant 查询家里各房间（客厅/卧室）的真实设备与温湿度、精准控制单个或多个设备，或在用户在米家 App 新增/删除/改名设备后重新同步米家设备列表。当 <home_devices> 已有目标 entity_id 时直接调 call_service；同时控制多盏灯或多项设备时务必在同一轮并发发出全部 call_service 调用，并可把简短自然的口头答应直接写在当轮正文中同步执行。",
+            "description": "查询或控制本地 Home Assistant 设备（客厅/卧室灯、开关、空调与温湿度）及同步米家变更。<home_devices> 已有目标 entity_id 时直接调 call_service，无需先查 get_states；多设备同轮并发调用，简短口头答应可直接写在当轮正文同步执行。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["get_states", "call_service", "command", "sync_devices"],
-                        "description": "get_states=查全屋设备及温湿度（带客厅/卧室房间标签）；call_service=精准控制单个或多个实体；command=发中文指令给 HA 本地意图；sync_devices=从米家云增量同步最新设备列表（用户增删改米家设备或灯组后使用）",
-                    },
-                    "command": {
-                        "type": "string",
-                        "description": "action=command 时的中文指令，如：打开卧室灯组",
+                        "enum": ["get_states", "call_service", "sync_devices"],
+                        "description": "get_states=查全屋实时开关状态与温湿度；call_service=精准控制单个或多个实体；sync_devices=米家增删改设备后增量同步",
                     },
                     "domain": {
                         "type": "string",
-                        "description": "action=call_service 时的域，如 light、switch、climate",
+                        "description": "call_service 的域，如 light、switch、climate",
                     },
                     "service": {
                         "type": "string",
-                        "description": "action=call_service 时的服务，如 turn_on、turn_off、set_temperature、set_hvac_mode",
+                        "description": "call_service 的服务，如 turn_on、turn_off、set_temperature、set_hvac_mode",
                     },
                     "entity_id": {
                         "type": "string",
-                        "description": "单个目标实体 ID（来自 get_states）",
+                        "description": "单个目标实体 ID（来自 <home_devices> 或 get_states）",
                     },
                     "entity_ids": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "批量控制多个同域实体时的实体 ID 列表（如一次关闭客厅全部 3 个补光灯/植物灯开关）",
+                        "description": "批量控制多个同域实体时的实体 ID 列表",
                     },
                     "service_data": {
                         "type": "object",
-                        "description": "可选附加参数，如 {\"temperature\": 26, \"hvac_mode\": \"cool\"}",
+                        "description": "可选附加参数，如 {\"brightness_pct\": 30, \"color_temp_kelvin\": 2700}",
                     },
                 },
                 "required": ["action"],
@@ -187,7 +183,7 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "calendar_control",
-            "description": "查询与管理个人日历日程（覆盖企业微信工作会议 + Apple iCloud「个人」「工作」「大麦」「携程」等全部日历，自动同步到 Mac 与 iPhone）。注意：1) 查「上次/之前/最近做过什么」（如绿植浇水、泡水、某次活动）时，优先传 start_date 为30天前、end_date 为今天且不传或用最宽泛的 query（避免漏掉「泡水」等不同措辞），或直接只传 query 不传 start_date（会自动搜前后 90 天并保留最新 40 条）；2) 企业微信日历严格只读；3) Apple iCloud 日历支持新增、修改、删除，默认写入「个人」日历。",
+            "description": "查询与管理个人日历（企微工作会议只读；Apple iCloud 全部日历可读写，新增默认写「个人」）。查过去或特定关键词记录时直接传 query，日期可留空。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -200,11 +196,11 @@ LIVE_TOOLS_SCHEMA: list[dict[str, Any]] = [
                             "update_event",
                             "delete_event",
                         ],
-                        "description": "list_events=查询指定日期范围的日程；list_calendars=查看已接入日历列表；create_event=在 iCloud 新增日程；update_event=修改 iCloud 已有日程；delete_event=删除 iCloud 已有日程",
+                        "description": "list_events=查日程；list_calendars=看日历列表；create_event/update_event/delete_event=读写 iCloud 日程",
                     },
                     "start_date": {
                         "type": "string",
-                        "description": "list_events 开始日期，如 today、tomorrow、2026-12-01；按 query 查历史或过去记录时请留空（自动搜前后90天）或传过去日期",
+                        "description": "list_events 开始日期（如 today、tomorrow、2026-12-01）；按 query 查过去记录时留空即可",
                     },
                     "end_date": {
                         "type": "string",
