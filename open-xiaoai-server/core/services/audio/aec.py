@@ -275,6 +275,8 @@ class AudioInputAECProcessor:
         self.frames_processed: int = 0
         self.clipped_mic_samples: int = 0
         self._fallback_warned: bool = False
+        self._playback_hangover_frames: int = 0
+        self._playback_hangover_limit: int = 30  # 300ms @ 10ms/frame prevents inter-clause AGC surge
 
         self.configure(mode=mode)
 
@@ -394,6 +396,7 @@ class AudioInputAECProcessor:
         with self._lock:
             self._residual.clear()
             self.gain = self.max_gain
+            self._playback_hangover_frames = 0
             if self._echo is not None:
                 self._echo.reset()
 
@@ -457,10 +460,17 @@ class AudioInputAECProcessor:
                 ).astype(np.float32)
 
             # Prevent AGC from boosting tiny residual speaker echo back up by
-            # +24 dB during active TTS / AirPlay playback. On OH2P 1.62.41,
-            # ch3>>16 quiet floor is ~0.7 RMS while active playback is ~200-1000+.
+            # +24 dB during active TTS / AirPlay playback AND short inter-clause pauses.
+            # On OH2P 1.62.41, ch3>>16 quiet floor is ~0.7 RMS while active playback is ~200-1000+.
+            block_frames = max(1, len(mic) // self.frame_size)
             ref_rms = float(np.sqrt(np.mean(reference.astype(np.float32) ** 2)))
-            playback_active = ref_rms >= 40.0
+            if ref_rms >= 40.0:
+                self._playback_hangover_frames = self._playback_hangover_limit
+            elif self._playback_hangover_frames > 0:
+                self._playback_hangover_frames = max(
+                    0, self._playback_hangover_frames - block_frames
+                )
+            playback_active = self._playback_hangover_frames > 0
             effective_max_gain = (
                 min(self.max_gain, 1.5) if playback_active else self.max_gain
             )

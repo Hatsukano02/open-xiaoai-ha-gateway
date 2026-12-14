@@ -243,6 +243,8 @@ class HAAssistConversationController:
         self._kws_barge_in_event: asyncio.Event | None = None
         # Single-branch speculative prefill bundle (adopted if user doesn't resume speaking)
         self._spec_bundle: dict | None = None
+        # Monotonic generation incremented whenever user starts or resumes speaking
+        self._speech_generation: int = 0
 
     def enqueue_initial_text(self, text: str) -> None:
         """Queue a one-shot utterance captured immediately after KWS barge-in."""
@@ -436,17 +438,26 @@ class HAAssistConversationController:
                 module=self.LOG_MODULE,
             )
 
-            # Adopt single-branch speculative prefill if user finished cleanly without resuming!
+            # Adopt single-branch speculative prefill ONLY if generation matches AND no
+            # new speech arrived after the snapshot (eliminates stale half-utterance race).
             if self._spec_bundle is not None:
-                adopted_spec = self._spec_bundle
+                cand = self._spec_bundle
                 self._spec_bundle = None
-                text = adopted_spec["text"]
-                logger.info(
-                    f"🚀 命中单分支微抢跑 (提前 {int((time.monotonic() - adopted_spec['started_at']) * 1000)}ms)",
-                    module=self.LOG_MODULE,
-                )
-                logger.user_speech(text, module=self.LOG_MODULE)
-            else:
+                pcm_delta = len(speech_bytes) - int(cand.get("pcm_len", 0))
+                if (
+                    cand.get("generation") == self._speech_generation
+                    and 0 <= pcm_delta <= 22000
+                ):
+                    adopted_spec = cand
+                    text = adopted_spec["text"]
+                    logger.info(
+                        f"🚀 命中单分支微抢跑 (提前 {int((time.monotonic() - adopted_spec['started_at']) * 1000)}ms)",
+                        module=self.LOG_MODULE,
+                    )
+                    logger.user_speech(text, module=self.LOG_MODULE)
+                else:
+                    await self._cancel_spec_bundle(cand)
+            if adopted_spec is None:
                 # 2. ASR: convert speech to text
                 from core.services.audio.asr import ASRService
 
@@ -558,16 +569,20 @@ class HAAssistConversationController:
         await first_chunk_ready.wait()
 
         if streamed_flag[0]:
+            spoken_chunks: list[str] = []
             interrupted = await self._play_tts_stream(
                 sentence_queue,
                 producer_task=llm_task,
                 bidi_session=bidi_session,
                 prosody=turn_prosody,
+                spoken_chunks=spoken_chunks,
             )
             continue_conv = True
+            llm_was_cancelled = False
             if not llm_task.done():
                 if interrupted:
                     llm_task.cancel()
+                    llm_was_cancelled = True
                 try:
                     _resp, continue_conv = await llm_task
                 except (asyncio.CancelledError, Exception):
@@ -577,6 +592,17 @@ class HAAssistConversationController:
                     _resp, continue_conv = llm_task.result()
                 except (asyncio.CancelledError, Exception):
                     continue_conv = True
+            if interrupted and llm_was_cancelled:
+                try:
+                    from core.services.llm.ocg import OCGClient
+
+                    OCGClient.record_interrupted_turn(
+                        getattr(self.backend, "_session_key", None) or "default",
+                        text,
+                        "".join(spoken_chunks),
+                    )
+                except Exception:
+                    pass
             if not interrupted and should_end_after_reply(text):
                 if not barge_in:
                     await self._start_recording()
@@ -721,8 +747,8 @@ class HAAssistConversationController:
         if bundle is not None:
             await self._cancel_spec_bundle(bundle)
 
-    def _launch_speculative_prefill(self, pcm_snapshot: bytes) -> None:
-        """Single-branch conservative OCG prefill (max 1 in-flight request)."""
+    def _launch_speculative_prefill(self, pcm_snapshot: bytes, generation: int) -> None:
+        """Single-branch conservative OCG prefill (max 1 in-flight request, generation-guarded)."""
         if os.environ.get("SPECULATIVE_PREFILL_ENABLED", "1").strip().lower() in (
             "0",
             "false",
@@ -730,19 +756,27 @@ class HAAssistConversationController:
             "off",
         ):
             return
-        if self._spec_bundle is not None or self._loop is None:
+        if (
+            self._spec_bundle is not None
+            or self._loop is None
+            or generation != self._speech_generation
+        ):
             return
         try:
+            from core.ha import looks_like_home_intent
             from core.services.audio.asr import ASRService
             from core.services.l0_router import match_l0_command
             from core.services.llm.tools import get_cached_room_atmosphere_sync
 
             text = ASRService.asr(pcm_snapshot, sample_rate=16000)
+            if generation != self._speech_generation:
+                return
             if not text or len(text) < 2:
                 return
             if any(kw in text for kw in self.exit_keywords):
                 return
-            if match_l0_command(text) is not None:
+            if match_l0_command(text) is not None or looks_like_home_intent(text):
+                # Never speculatively execute side-effecting device or speaker commands
                 return
             prosody = _compute_utterance_prosody(
                 pcm_snapshot, text, get_cached_room_atmosphere_sync()
@@ -751,7 +785,11 @@ class HAAssistConversationController:
             return
 
         def _start_on_loop():
-            if self._spec_bundle is not None or not self.active:
+            if (
+                self._spec_bundle is not None
+                or not self.active
+                or generation != self._speech_generation
+            ):
                 return
             sentence_queue: asyncio.Queue[str | None] = asyncio.Queue()
             first_chunk_ready = asyncio.Event()
@@ -799,6 +837,8 @@ class HAAssistConversationController:
                 "llm_task": llm_task,
                 "bidi_session": bidi_session,
                 "started_at": time.monotonic(),
+                "generation": generation,
+                "pcm_len": len(pcm_snapshot),
             }
 
         self._loop.call_soon_threadsafe(_start_on_loop)
@@ -866,11 +906,13 @@ class HAAssistConversationController:
 
         # Tap into VAD's audio stream to record frames while waiting for silence,
         # and run Pipecat Smart Turn v3.2 (~29ms ONNX) for dynamic 3-zone EoT!
+        self._speech_generation += 1
         _orig_handle_speech = vad._handle_speech_frame
         _orig_handle_silence = vad._handle_silence_frame
         trailing_silence_frames = 0
         smart_turn_checked = False
         extra_patience_used = 0
+        smart_turn_trigger_frames = 10  # 320ms @ 32ms/frame (avoids cutting mid-sentence breaths)
         smart_turn_ready = False
         try:
             from core.services.audio.smart_turn import SmartTurnDetector
@@ -879,48 +921,60 @@ class HAAssistConversationController:
         except Exception:
             smart_turn_ready = False
 
-        def _evaluate_smart_turn(pcm_snapshot: bytes) -> None:
-            nonlocal is_recording, extra_patience_used
+        def _evaluate_smart_turn(pcm_snapshot: bytes, eval_gen: int) -> None:
+            nonlocal is_recording, extra_patience_used, trailing_silence_frames, smart_turn_checked
             try:
                 from core.services.audio.smart_turn import SmartTurnDetector
 
                 prob = SmartTurnDetector.predict_pcm(pcm_snapshot)
-                if prob is None or not is_recording or trailing_silence_frames < 5:
+                if (
+                    prob is None
+                    or not is_recording
+                    or eval_gen != self._speech_generation
+                    or trailing_silence_frames < smart_turn_trigger_frames
+                ):
                     return
-                if prob >= 0.72:
+                if prob >= 0.80:
                     logger.info(
-                        f"⚡ SmartTurn 提前判定说完 (prob={prob:.2f})",
+                        f"⚡ SmartTurn 判定说完 (prob={prob:.2f})",
                         module=self.LOG_MODULE,
                     )
                     is_recording = False
+                    vad.pause()
                     if self._vad_future and not self._vad_future.done():
                         self._loop.call_soon_threadsafe(
                             self._vad_future.set_result, b"".join(recording_frames)
                         )
-                elif prob >= 0.40:
+                elif prob >= 0.50:
                     logger.debug(
                         f"🚀 SmartTurn 边界态触发单分支微抢跑 (prob={prob:.2f})",
                         module=self.LOG_MODULE,
                     )
-                    self._launch_speculative_prefill(pcm_snapshot)
-                elif extra_patience_used < 1:
+                    self._launch_speculative_prefill(pcm_snapshot, eval_gen)
+                elif extra_patience_used < 2:
                     extra_patience_used += 1
-                    if hasattr(vad, "silence_frames"):
-                        vad.silence_frames = 0
+                    # Properly reset VAD sample counter (NOT silence_frames list!)
+                    # so user can pause mid-thought up to ~1.2s without getting cut off.
+                    if hasattr(vad, "silence_count"):
+                        vad.silence_count = 0
+                    trailing_silence_frames = 0
+                    smart_turn_checked = False
                     logger.info(
-                        f"🧠 SmartTurn 检测到思考停顿 (prob={prob:.2f})，自动延长等待",
+                        f"🧠 SmartTurn 检测到思考停顿 (prob={prob:.2f})，自动延长等待 ({extra_patience_used}/2)",
                         module=self.LOG_MODULE,
                     )
             except Exception as exc:
                 logger.debug(f"SmartTurn eval skipped: {exc}", module=self.LOG_MODULE)
 
         def _recording_speech_frame(frames):
-            nonlocal trailing_silence_frames, smart_turn_checked
+            nonlocal trailing_silence_frames, smart_turn_checked, extra_patience_used
             if is_recording:
                 recording_frames.append(bytes(frames))
-                if trailing_silence_frames > 0:
+                if trailing_silence_frames > 0 or extra_patience_used > 0:
+                    self._speech_generation += 1
                     trailing_silence_frames = 0
                     smart_turn_checked = False
+                    extra_patience_used = 0
                     if self._spec_bundle is not None and self._loop is not None:
                         asyncio.run_coroutine_threadsafe(
                             self._discard_speculative_bundle(), self._loop
@@ -935,14 +989,15 @@ class HAAssistConversationController:
                 if (
                     smart_turn_ready
                     and not smart_turn_checked
-                    and trailing_silence_frames == 5
+                    and trailing_silence_frames == smart_turn_trigger_frames
                 ):
                     pcm_snapshot = b"".join(recording_frames)
-                    if len(pcm_snapshot) >= 10240:  # >= 320ms speech
+                    if len(pcm_snapshot) >= 15360:  # >= 480ms audio
                         smart_turn_checked = True
+                        eval_gen = self._speech_generation
                         threading.Thread(
                             target=_evaluate_smart_turn,
-                            args=(pcm_snapshot,),
+                            args=(pcm_snapshot, eval_gen),
                             name="smart-turn-eval",
                             daemon=True,
                         ).start()
@@ -1005,6 +1060,7 @@ class HAAssistConversationController:
             return None
 
         finally:
+            vad.pause()
             EventManager.on_speech = original_on_speech
             EventManager.on_silence = original_on_silence
             vad._handle_speech_frame = _orig_handle_speech
@@ -1158,6 +1214,7 @@ class HAAssistConversationController:
         producer_task: asyncio.Task | None = None,
         bidi_session=None,
         prosody: dict | None = None,
+        spoken_chunks: list[str] | None = None,
     ) -> bool:
         """Play a stream of sentences sequentially under one continuous barge-in session.
 
@@ -1172,6 +1229,13 @@ class HAAssistConversationController:
         stop_monitor = threading.Event()
         barge_in_event = asyncio.Event()
         barge_in_state: dict[str, object] = {"triggered": False, "prefix": None}
+        # Timestamp when first real PCM chunk hits speaker (grace_ms starts HERE, not before TTFA!)
+        playback_started_at: list[float] = [0.0]
+
+        def _mark_playback_started() -> None:
+            if playback_started_at[0] == 0.0:
+                playback_started_at[0] = time.monotonic()
+
         monitor_thread: threading.Thread | None = None
         kws_ref = None
 
@@ -1198,6 +1262,8 @@ class HAAssistConversationController:
                 from core.services.audio.vad.silero import Silero
                 from core.services.protocols.typing import AudioConfig
 
+                # Isolated stateful VAD wrapper sharing ONNX session (zero cross-thread state race)
+                isolated_vad = Silero.create_isolated_vad()
                 audio = MyAudio.create()
                 stream = audio.open(
                     format=AudioConfig.FORMAT,
@@ -1208,20 +1274,21 @@ class HAAssistConversationController:
                     start=True,
                 )
                 try:
-                    Silero.model.reset_states()
+                    isolated_vad.reset_states()
                     pre_buf: deque[bytes] = deque(maxlen=25)
                     snippet_frames: list[bytes] = []
-                    started_at = time.monotonic()
                     grace_s = grace_ms / 1000.0
                     needed_frames = max(4, min_speech_ms // 32)
                     bc_filter_on = os.environ.get(
                         "BARGE_IN_BACKCHANNEL_FILTER", "1"
                     ).strip().lower() not in ("0", "false", "no", "off")
-                    # Sustained speech (>=384ms) or strong voice (>=650 RMS for >=224ms)
-                    # cuts playback immediately; brief 192-352ms utterances get classified
-                    # so friendly backchannels ("嗯/对/哈哈") don't kill playback!
-                    hard_cut_frames = max(needed_frames + 4, 12)
-                    strong_cut_frames = max(needed_frames + 1, 7)
+                    # Hard-cut without waiting for ASR requires BOTH high VAD confidence
+                    # and sustained/strong voice so borderline residual echo (e.g. vad=0.53)
+                    # goes through 21ms ASR verification instead of killing playback!
+                    hard_cut_frames = max(needed_frames + 6, 14)  # >= 448ms sustained speech
+                    strong_cut_frames = max(needed_frames + 2, 8)  # >= 256ms high-confidence voice
+                    strong_vad_thr = max(0.75, vad_thr + 0.20)
+                    strong_rms_thr = max(750.0, min_rms * 3.0)
                     speech_hits = 0
                     strong_hits = 0
                     miss_streak = 0
@@ -1248,15 +1315,17 @@ class HAAssistConversationController:
                             time.sleep(0.01)
                             continue
                         pre_buf.append(frame)
-                        if time.monotonic() - started_at < grace_s:
+                        # Wait until speaker actually emits first PCM chunk + AEC3 transient grace window
+                        t_start = playback_started_at[0]
+                        if t_start == 0.0 or (time.monotonic() - t_start) < grace_s:
                             continue
 
                         arr = np.frombuffer(frame, dtype=np.int16)
                         rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
-                        prob = Silero.vad(frame, 16000) or 0.0 if rms >= min_rms else 0.0
+                        prob = isolated_vad(frame, 16000) or 0.0 if rms >= min_rms else 0.0
                         if rms >= min_rms and prob >= vad_thr:
                             speech_hits += 1
-                            if rms >= max(650.0, min_rms * 2.5):
+                            if rms >= strong_rms_thr and prob >= strong_vad_thr:
                                 strong_hits += 1
                             miss_streak = 0
                             snippet_frames.append(frame)
@@ -1265,7 +1334,7 @@ class HAAssistConversationController:
                                 _trigger_barge_in(prob, rms, speech_hits * 32)
                                 break
                             if bc_filter_on and (
-                                speech_hits >= hard_cut_frames
+                                (speech_hits >= hard_cut_frames and prob >= max(0.65, vad_thr + 0.10))
                                 or strong_hits >= strong_cut_frames
                             ):
                                 _trigger_barge_in(prob, rms, speech_hits * 32)
@@ -1277,7 +1346,7 @@ class HAAssistConversationController:
                                 and needed_frames <= speech_hits < hard_cut_frames
                                 and miss_streak == 4
                             ):
-                                # Brief 192-352ms utterance just ended -> classify (~21ms)!
+                                # Brief utterance ended -> verify with ~21ms local ASR!
                                 try:
                                     from core.services.audio.asr import ASRService
 
@@ -1286,7 +1355,7 @@ class HAAssistConversationController:
                                     bc_text = ""
                                 if not bc_text or is_backchannel_utterance(bc_text):
                                     logger.info(
-                                        f"💬 识别为友好附和 ({bc_text or '短音'})，保持播报不断流",
+                                        f"💬 识别为友好附和/残余回声 ({bc_text or '空'})，保持播报不断流",
                                         module=self.LOG_MODULE,
                                     )
                                     speech_hits = 0
@@ -1321,6 +1390,8 @@ class HAAssistConversationController:
                         sentence_queue,
                         playback_token=self._playback_token,
                         barge_in_event=barge_in_event,
+                        on_first_audio=_mark_playback_started,
+                        on_chunk_sent=spoken_chunks.append if spoken_chunks is not None else None,
                     )
                     if used_bidi:
                         return
@@ -1345,6 +1416,9 @@ class HAAssistConversationController:
                 if barge_in_state["triggered"]:
                     break
                 last_played_text = segment
+                if spoken_chunks is not None:
+                    spoken_chunks.append(segment)
+                _mark_playback_started()
                 ok = await self.backend.play_response_with_tts(
                     segment,
                     tts_speaker=speaker_voice,

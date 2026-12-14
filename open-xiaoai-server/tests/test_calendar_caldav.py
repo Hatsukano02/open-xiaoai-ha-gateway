@@ -1,10 +1,14 @@
-import asyncio
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import AsyncMock
 
-from core.services.llm.calendar import CalDAVAccount, CalendarInfo, CalendarManager
+import tests._helpers  # noqa: F401 - ensures project root on sys.path
+
+from core.services.llm.calendar import (
+    CalDAVAccount,
+    CalendarManager,
+    _matches_calendar_query,
+)
 
 
 _SAMPLE_WECOM_ICS = """BEGIN:VCALENDAR
@@ -216,6 +220,14 @@ class TestCalendarCalDAV(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(l3["count"], 0)
         finally:
             tmp.cleanup()
+
+    def test_calendar_relaxed_synonym_matching(self):
+        self.assertFalse(_matches_calendar_query("鹿王 泡水·花1", "鹿王浇水", relaxed=False))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "鹿王浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "鹿王 浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("鹿王 泡水·花1", "浇水", relaxed=True))
+        self.assertTrue(_matches_calendar_query("龟背竹 花1", "龟背竹施肥", relaxed=True))
+        self.assertFalse(_matches_calendar_query("专病周会", "鹿王浇水", relaxed=True))
 
 
 if __name__ == "__main__":

@@ -89,16 +89,19 @@ _HANN_WINDOW: Optional[np.ndarray] = None
 def extract_whisper_log_mel(audio_f32: np.ndarray) -> np.ndarray:
     """Convert 16kHz mono float32 audio into Whisper [1, 80, 800] log-mel features.
 
-    Matches Pipecat Smart Turn v3 preprocessing:
+    Matches Pipecat Smart Turn v3.2 (`_whisper_features.py` / HuggingFace
+    `WhisperFeatureExtractor(chunk_length=8, do_normalize=True)`):
     - Truncate to last 8s or left-pad with zeros so speech sits at the right edge.
-    - Reflect-padded periodic Hann STFT (n_fft=400, hop_length=160) -> 800 frames.
+    - Zero-mean unit-variance waveform normalization (`do_normalize=True`) so
+      far-field quiet speech does not collapse into silence features.
+    - Reflect-padded float64 periodic Hann STFT (n_fft=400, hop_length=160) -> 800 frames.
     - Slaney 80-bin mel filterbank + log10 dynamic-range clamp + (x + 4) / 4.
     """
     global _MEL_FILTERS, _HANN_WINDOW
     if _MEL_FILTERS is None:
-        _MEL_FILTERS = _build_whisper_mel_filters()
+        _MEL_FILTERS = _build_whisper_mel_filters().astype(np.float64)
     if _HANN_WINDOW is None:
-        _HANN_WINDOW = np.hanning(N_FFT + 1)[:-1].astype(np.float32)
+        _HANN_WINDOW = np.hanning(N_FFT + 1)[:-1].astype(np.float64)
 
     wav = np.asarray(audio_f32, dtype=np.float32).reshape(-1)
     if wav.size > MAX_SAMPLES:
@@ -108,20 +111,16 @@ def extract_whisper_log_mel(audio_f32: np.ndarray) -> np.ndarray:
         padded[MAX_SAMPLES - wav.size :] = wav
         wav = padded
 
+    # Critical: match WhisperFeatureExtractor(do_normalize=True) used by Smart Turn v3 training.
+    wav = (wav - wav.mean()) / np.sqrt(wav.var() + 1e-7)
+
     pad = N_FFT // 2
-    wav_padded = np.pad(wav, (pad, pad), mode="reflect")
-    # Build 800 strided frames of length 400 (hop 160)
-    stride = wav_padded.strides[0]
-    frames = np.lib.stride_tricks.as_strided(
-        wav_padded,
-        shape=(N_FRAMES, N_FFT),
-        strides=(HOP_LENGTH * stride, stride),
-    )
-    windowed = frames * _HANN_WINDOW
-    spec = np.fft.rfft(windowed, n=N_FFT, axis=1)
-    magnitudes = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float32)
-    mel_spec = _MEL_FILTERS @ magnitudes.T  # [80, 800]
-    log_spec = np.log10(np.maximum(mel_spec, 1e-10))
+    wav_padded = np.pad(wav.astype(np.float64), (pad, pad), mode="reflect")
+    frames = np.lib.stride_tricks.sliding_window_view(wav_padded, N_FFT)[::HOP_LENGTH]
+    spec = np.fft.rfft(frames * _HANN_WINDOW, axis=-1)
+    magnitudes = (np.abs(spec) ** 2).T  # [201, 801]
+    mel_spec = np.maximum(1e-10, _MEL_FILTERS @ magnitudes)  # [80, 801]
+    log_spec = np.log10(mel_spec)[:, :N_FRAMES]  # drop trailing frame -> [80, 800]
     log_spec = np.maximum(log_spec, float(log_spec.max()) - 8.0)
     log_spec = (log_spec + 4.0) / 4.0
     return log_spec[np.newaxis, :, :].astype(np.float32)

@@ -139,7 +139,11 @@ APP_CONFIG = {
     "vad": {
         "threshold": 0.15,
         "min_speech_duration": 220,
-        "min_silence_duration": 380,
+        # With SmartTurn v3.2 checking at 320ms (~350ms ready):
+        # - Completed utterances end at ~350ms via SmartTurn
+        # - Borderline utterances prefill at ~350ms and finalize at 520ms
+        # - Mid-thought pauses reset silence_count before 520ms (160ms+ safety margin)
+        "min_silence_duration": 520,
     },
     "audio_input": {
         # KWS 专用远场微增益（仅作用于唤醒检测，不影响对话 ASR）

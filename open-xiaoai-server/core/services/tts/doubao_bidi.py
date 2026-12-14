@@ -188,6 +188,8 @@ class DoubaoBidiSession:
         *,
         playback_token: int,
         barge_in_event: asyncio.Event,
+        on_first_audio=None,
+        on_chunk_sent=None,
     ) -> bool:
         """Consume text chunks from `sentence_queue` and pipe PCM live to Rust PcmStreamPlayer.
 
@@ -229,6 +231,11 @@ class DoubaoBidiSession:
                         if not ok:
                             break
                         sent_any_text = True
+                        if on_chunk_sent is not None:
+                            try:
+                                on_chunk_sent(chunk)
+                            except Exception:
+                                pass
             finally:
                 if sent_any_text and not barge_in_event.is_set():
                     await self.finish_input()
@@ -265,6 +272,11 @@ class DoubaoBidiSession:
                                             f"[TTS-Bidi] First PCM chunk in {self.first_audio_ms}ms "
                                             f"(vol={self.volume:.2f}, speed={self.speed:.2f})"
                                         )
+                                    if self.audio_bytes == 0 and on_first_audio is not None:
+                                        try:
+                                            on_first_audio()
+                                        except Exception:
+                                            pass
                                     self.audio_bytes += len(pcm)
                                     await player.push(pcm)
                         elif ev == "final":

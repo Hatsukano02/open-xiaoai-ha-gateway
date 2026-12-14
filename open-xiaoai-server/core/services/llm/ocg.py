@@ -924,6 +924,30 @@ class OCGClient:
         return reply
 
     @classmethod
+    def record_interrupted_turn(
+        cls,
+        session_key: str,
+        user_text: str,
+        spoken_reply: str = "",
+    ) -> None:
+        """Preserve user's utterance in session history when mid-reply barge-in
+        cancels an in-flight streaming LLM call before normal commit."""
+        text = (user_text or "").strip()
+        if not text:
+            return
+        cfg = cls._cfg()
+        state = cls._get_or_create_state(session_key or "default", cfg["idle_seconds"])
+        # Avoid duplicate append if the LLM task already committed this exact user text
+        if len(state.messages) >= 2 and state.messages[-2].get("role") == "user" and state.messages[-2].get("content") == text:
+            return
+        partial = (spoken_reply or "").strip()
+        assistant_note = f"{partial}（被打断）" if partial else "（还没说完就被打断了）"
+        state.messages.append({"role": "user", "content": text})
+        state.messages.append({"role": "assistant", "content": assistant_note})
+        state.messages = _trim_history_cleanly(state.messages, cfg["max_history_turns"])
+        state.last_used = time.monotonic()
+
+    @classmethod
     async def distill_session(cls, session_key: str = "default") -> int:
         """Async post-session memory distiller (runs after conversation exit, 0ms UX cost).
 
