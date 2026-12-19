@@ -500,12 +500,95 @@ class HAManager:
             return reply, True
         return None
 
-    THINKING_FILLER_PHRASES: tuple[str, ...] = (
-        "嗯，我想想",
-        "我想想哈",
-        "让我想想",
-        "等下我看看",
+    # Natural, restrained spoken filler pools partitioned by tool category (0ms local routing).
+    THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
+        "calendar": (
+            "我看一下日程",
+            "我翻一下日历",
+            "等下，我看下安排",
+        ),
+        "weather": (
+            "我看一下天气",
+            "等下，我查下天气",
+            "我看下天气预报",
+        ),
+        "search": (
+            "我帮你查一下",
+            "等下，我搜一下",
+            "我上网查一下",
+        ),
+        "memory": (
+            "让我想一下",
+            "嗯，我想想",
+            "等下，我回忆一下",
+        ),
+        "home": (
+            "我看一下家里设备",
+            "等下，我看下屋里情况",
+        ),
+        "general": (
+            "稍等一下",
+            "等下，我看看",
+            "我确认一下",
+            "让我想一下",
+        ),
+    }
+    THINKING_FILLER_PHRASES: tuple[str, ...] = tuple(
+        dict.fromkeys(p for pool in THINKING_FILLER_POOLS.values() for p in pool)
     )
+    _filler_bags: dict[str, list[str]] = {}
+    _last_filler_phrase: str = ""
+
+    @classmethod
+    def _resolve_filler_category(cls, tool_names: list[str] | None) -> str:
+        names = [str(n or "").lower() for n in (tool_names or [])]
+        if any("calendar" in n or "caldav" in n for n in names):
+            return "calendar"
+        if any("weather" in n for n in names):
+            return "weather"
+        if any("search" in n or "web" in n for n in names):
+            return "search"
+        if any("memory" in n or "recall" in n for n in names):
+            return "memory"
+        if any("home" in n or "ha_" in n or "device" in n for n in names):
+            return "home"
+        return "general"
+
+    @classmethod
+    def _pick_cached_filler(
+        cls,
+        tool_names: list[str] | None,
+        cache: Any,
+        speaker_id: str,
+    ) -> Optional[tuple[str, bytes]]:
+        """Pick a context-matched cached PCM filler using shuffle-without-immediate-repeat."""
+        import random
+
+        cat = cls._resolve_filler_category(tool_names)
+        pool = cls.THINKING_FILLER_POOLS.get(cat) or cls.THINKING_FILLER_POOLS["general"]
+        cached_map: dict[str, bytes] = {}
+        for p in pool:
+            pcm = cache.get(p, speaker=speaker_id, sample_rate=24000)
+            if pcm:
+                cached_map[p] = pcm
+        if not cached_map:
+            for p in cls.THINKING_FILLER_PHRASES:
+                pcm = cache.get(p, speaker=speaker_id, sample_rate=24000)
+                if pcm:
+                    cached_map[p] = pcm
+        if not cached_map:
+            return None
+
+        bag = [p for p in cls._filler_bags.get(cat, []) if p in cached_map]
+        if not bag:
+            bag = list(cached_map.keys())
+            random.shuffle(bag)
+            if len(bag) > 1 and bag[0] == cls._last_filler_phrase:
+                bag.append(bag.pop(0))
+        phrase = bag.pop(0)
+        cls._filler_bags[cat] = bag
+        cls._last_filler_phrase = phrase
+        return phrase, cached_map[phrase]
 
     @classmethod
     async def prewarm_filler_cache(cls) -> int:
@@ -568,23 +651,16 @@ class HAManager:
             nonlocal filler_task
             if not filler_enabled:
                 return
-            phrases = cls.THINKING_FILLER_PHRASES
             cache = cls._get_tts_cache()
             _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
-
-            # Prefer a phrase already warm in disk 24kHz PCM cache for guaranteed 0ms playback!
-            cached_candidates: list[tuple[str, bytes]] = []
-            for p in phrases:
-                pcm = cache.get(p, speaker=speaker_id, sample_rate=24000)
-                if pcm:
-                    cached_candidates.append((p, pcm))
+            picked = cls._pick_cached_filler(tool_names, cache, speaker_id)
 
             # In streaming mode, push the pre-cached 24kHz PCM directly onto the SAME
             # FIFO queue so DoubaoBidiSession writes it straight to PcmStreamPlayer (0ms,
             # zero WS buffering, zero channel collision, full WebRTC AEC3 barge-in!).
             if on_sentence is not None:
-                if cached_candidates:
-                    phrase, pcm = random.choice(cached_candidates)
+                if picked:
+                    phrase, pcm = picked
                     try:
                         on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
                     except Exception:
@@ -600,7 +676,8 @@ class HAManager:
 
             if filler_task is not None:
                 return
-            phrase = random.choice(phrases)
+            cat = cls._resolve_filler_category(tool_names)
+            phrase = random.choice(cls.THINKING_FILLER_POOLS.get(cat) or cls.THINKING_FILLER_PHRASES)
 
             async def _play_filler() -> None:
                 try:
@@ -637,20 +714,21 @@ class HAManager:
             "0", "false", "no", "off"
         )
 
-        def _on_tool_start(_tool_names: list[str]) -> None:
+        def _on_tool_start(tool_names: list[str]) -> None:
             if not filler_enabled or on_sentence is None:
                 return
             cache = cls._get_tts_cache()
             _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
-            cached = [
-                (p, pcm)
-                for p in cls.THINKING_FILLER_PHRASES
-                if (pcm := cache.get(p, speaker=speaker_id, sample_rate=24000))
-            ]
-            if cached:
-                phrase, pcm = random.choice(cached)
+            picked = cls._pick_cached_filler(tool_names, cache, speaker_id)
+            if picked:
+                phrase, pcm = picked
                 try:
                     on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
+                except Exception:
+                    pass
+            else:
+                try:
+                    asyncio.create_task(cls.prewarm_filler_cache())
                 except Exception:
                     pass
 

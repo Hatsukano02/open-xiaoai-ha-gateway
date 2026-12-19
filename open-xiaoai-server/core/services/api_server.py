@@ -455,6 +455,7 @@ class APIServer:
             return web.json_response({"success": False, "error": "Missing required field: text"}, status=400)
 
         priority = str(data.get("priority") or "normal").strip().lower()
+        bypass_quiet = bool(data.get("bypass_quiet", False))
         source = str(data.get("source") or "external").strip()
         job_id = str(data.get("job_id") or "").strip()
         item = {
@@ -465,8 +466,8 @@ class APIServer:
             "queued_at": time.time(),
         }
 
-        # Policy 1: Quiet hours guard (unless priority == "urgent")
-        if priority != "urgent" and is_in_quiet_hours():
+        # Policy 1: Quiet hours guard (Hub may pass bypass_quiet=True after clearing its own waking/active guard)
+        if priority != "urgent" and not bypass_quiet and is_in_quiet_hours():
             self._announce_queue.append(item)
             logger.info(f"[Announce] Deferred during quiet hours (job={job_id}): {text[:50]}")
             return web.json_response(

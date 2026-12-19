@@ -219,6 +219,36 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(d.reason, "recovered_noise_ceiling")
         self.assertEqual(fc_noise.state, FloorController.SPEAKING)
 
+    def test_thinking_filler_category_pools_and_no_consecutive_repeat(self):
+        from core.ha import HAManager
+
+        class _FakeCache:
+            def get(self, text, **_kw):
+                return f"pcm:{text}".encode("utf-8")
+
+        HAManager._filler_bags.clear()
+        HAManager._last_filler_phrase = ""
+        cache = _FakeCache()
+
+        # Verify tool-category routing
+        p_cal, _ = HAManager._pick_cached_filler(["calendar_control"], cache, "spk")
+        self.assertIn(p_cal, HAManager.THINKING_FILLER_POOLS["calendar"])
+        p_w, _ = HAManager._pick_cached_filler(["get_weather"], cache, "spk")
+        self.assertIn(p_w, HAManager.THINKING_FILLER_POOLS["weather"])
+        p_s, _ = HAManager._pick_cached_filler(["web_search"], cache, "spk")
+        self.assertIn(p_s, HAManager.THINKING_FILLER_POOLS["search"])
+        p_m, _ = HAManager._pick_cached_filler(["recall_memory"], cache, "spk")
+        self.assertIn(p_m, HAManager.THINKING_FILLER_POOLS["memory"])
+        p_h, _ = HAManager._pick_cached_filler(["home_control"], cache, "spk")
+        self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home"])
+
+        # Verify zero consecutive duplicates across 12 picks in same category
+        prev = ""
+        for _ in range(12):
+            phrase, _ = HAManager._pick_cached_filler(["web_search"], cache, "spk")
+            self.assertNotEqual(phrase, prev)
+            prev = phrase
+
 
 if __name__ == "__main__":
     unittest.main()
