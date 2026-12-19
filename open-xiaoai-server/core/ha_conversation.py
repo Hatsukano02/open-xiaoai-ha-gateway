@@ -359,15 +359,17 @@ class HAAssistConversationController:
                 await self._call_after_wakeup(
                     reason="exit" if result == "exit" else "timeout"
                 )
-                # Fire-and-forget Hermes-style async memory distillation (0ms UX cost)
+                # Fire-and-forget async memory distillation / host hub session_end (0ms UX cost)
                 try:
-                    from core.services.llm.ocg import OCGClient
+                    sess_key = getattr(self.backend, "_session_key", None) or "default"
+                    if getattr(self.backend, "_l2_mode", "") == "external_hub":
+                        from core.services.external_hub import ExternalHubClient
 
-                    asyncio.create_task(
-                        OCGClient.distill_session(
-                            getattr(self.backend, "_session_key", None) or "default"
-                        )
-                    )
+                        asyncio.create_task(ExternalHubClient.notify_session_end(sess_key))
+                    else:
+                        from core.services.llm.ocg import OCGClient
+
+                        asyncio.create_task(OCGClient.distill_session(sess_key))
                 except Exception:
                     pass
                 break
@@ -400,10 +402,16 @@ class HAAssistConversationController:
             self._pending_speech_prefix = None
 
             from core.services.audio.asr.doubao_stream import DoubaoStreamingASR
-            from core.services.llm.ocg import OCGClient
 
             session_key = getattr(self.backend, "_session_key", None) or "default"
-            dialog_ctx = OCGClient.get_recent_dialog_context(session_key, limit=4)
+            if getattr(self.backend, "_l2_mode", "") == "external_hub":
+                from core.services.external_hub import ExternalHubClient
+
+                dialog_ctx = await ExternalHubClient.get_recent_dialog_context(session_key, limit=4)
+            else:
+                from core.services.llm.ocg import OCGClient
+
+                dialog_ctx = OCGClient.get_recent_dialog_context(session_key, limit=4)
             asr_session = DoubaoStreamingASR.create_session(dialog_ctx=dialog_ctx)
             asr_started_ref = [False]
 
@@ -598,13 +606,23 @@ class HAAssistConversationController:
                     continue_conv = True
             if interrupted and llm_was_cancelled:
                 try:
-                    from core.services.llm.ocg import OCGClient
+                    sess_key = getattr(self.backend, "_session_key", None) or "default"
+                    if getattr(self.backend, "_l2_mode", "") == "external_hub":
+                        from core.services.external_hub import ExternalHubClient
 
-                    OCGClient.record_interrupted_turn(
-                        getattr(self.backend, "_session_key", None) or "default",
-                        text,
-                        "".join(spoken_chunks),
-                    )
+                        asyncio.create_task(
+                            ExternalHubClient.record_interrupted_turn(
+                                sess_key, text, "".join(spoken_chunks)
+                            )
+                        )
+                    else:
+                        from core.services.llm.ocg import OCGClient
+
+                        OCGClient.record_interrupted_turn(
+                            sess_key,
+                            text,
+                            "".join(spoken_chunks),
+                        )
                 except Exception:
                     pass
             if not interrupted and not continue_conv:

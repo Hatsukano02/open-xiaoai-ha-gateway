@@ -625,19 +625,69 @@ class HAManager:
         return reply, (not OCGClient.last_should_end)
 
     @classmethod
+    async def _process_via_external_hub(
+        cls, text: str, on_sentence: Any = None
+    ) -> tuple[Optional[str], bool]:
+        """Delegate turn to host-native 3-track hybrid hub (MLX edge + cloud + Hermes)."""
+        import random
+        from core.services.external_hub import ExternalHubClient
+        from core.services.tts.doubao_bidi import CachedPcmChunk
+
+        filler_enabled = os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() not in (
+            "0", "false", "no", "off"
+        )
+
+        def _on_tool_start(_tool_names: list[str]) -> None:
+            if not filler_enabled or on_sentence is None:
+                return
+            cache = cls._get_tts_cache()
+            _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
+            cached = [
+                (p, pcm)
+                for p in cls.THINKING_FILLER_PHRASES
+                if (pcm := cache.get(p, speaker=speaker_id, sample_rate=24000))
+            ]
+            if cached:
+                phrase, pcm = random.choice(cached)
+                try:
+                    on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
+                except Exception:
+                    pass
+
+        reply = await ExternalHubClient.chat_stream(
+            text,
+            session_key=cls._session_key or "default",
+            on_tool_start=_on_tool_start if filler_enabled else None,
+            on_sentence=on_sentence,
+        )
+        cls.last_error_kind = ExternalHubClient.last_error_kind
+        return reply, (not ExternalHubClient.last_should_end)
+
+    @classmethod
     async def process(
         cls, text: str, on_sentence: Any = None
     ) -> tuple[Optional[str], bool]:
-        """Route text through L1 (HA local intent) -> L2 (OCG direct or HA agent).
+        """Route text through external_hub (host 3-track hybrid) OR L1/L2 OCG/HA.
 
         Returns ``(reply_text, continue_conversation)``, or ``(None, False)`` on failure.
         """
+        from core.services.external_hub import ExternalHubClient
         from core.services.llm.ocg import OCGClient
 
         cls.last_error_kind = None
 
         if not cls.is_enabled():
             logger.warning("[HA] HA is disabled, cannot process text")
+            return None, False
+
+        # Step 0: Host-native 3-track hybrid hub (Apple M6 MLX edge + cloud + Hermes)
+        if cls._l2_mode == "external_hub" and ExternalHubClient.is_configured():
+            reply, cont = await cls._process_via_external_hub(text, on_sentence=on_sentence)
+            if reply is not None or cls.last_error_kind != "request_failed":
+                return reply, cont
+            if cls._fallback_to_ocg and OCGClient.is_configured():
+                logger.warning("[HA] External hub unreachable; falling back to built-in OCGClient")
+                return await cls._process_via_ocg(text, on_sentence=on_sentence)
             return None, False
 
         # Step 1: L1 deterministic local HA intent fast path (< 200ms, offline capable)

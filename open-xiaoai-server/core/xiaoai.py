@@ -346,6 +346,12 @@ class XiaoAI:
 
     @classmethod
     def __start_calendar_sync_loop(cls):
+        import os
+
+        if os.getenv("L2_MODE", "").strip().lower() == "external_hub":
+            logger.info("[Calendar] Delegated to external_hub; skipping in-container CalDAV polling")
+            return
+
         async def _sync_worker():
             try:
                 from core.services.llm.calendar import get_calendar_manager

@@ -4,9 +4,12 @@ Provides endpoints to play text/audio remotely
 """
 
 import asyncio
+from collections import deque
+from datetime import datetime
 import json
 import os
 import tempfile
+import time
 from collections.abc import Coroutine
 from typing import Any
 
@@ -18,17 +21,59 @@ from core.utils.config import ConfigManager
 from core.utils.logger import logger
 
 
+def _parse_hhmm(raw: str, default: tuple[int, int]) -> tuple[int, int]:
+    try:
+        h, m = str(raw).strip().split(":")
+        return int(h), int(m)
+    except Exception:
+        return default
+
+
+def is_in_quiet_hours(now: datetime | None = None) -> bool:
+    """Return True during configured quiet hours (default 23:30-07:30)."""
+    dt = now or datetime.now()
+    cur = dt.hour * 60 + dt.minute
+    sh, sm = _parse_hhmm(os.environ.get("ANNOUNCE_QUIET_START", "23:30"), (23, 30))
+    eh, em = _parse_hhmm(os.environ.get("ANNOUNCE_QUIET_END", "07:30"), (7, 30))
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m > end_m:
+        return cur >= start_m or cur < end_m
+    return start_m <= cur < end_m
+
+
 class APIServer:
-    """HTTP API Server to control the XiaoAI speaker remotely"""
+    """HTTP API Server to control the XiaoAI speaker remotely (Bearer-authenticated)."""
 
     def __init__(self, host: str = "0.0.0.0", port: int = 8080):
         self.host = host
         self.port = port
         self.config = ConfigManager.instance()
-        self.app = web.Application()
+        self._announce_queue: deque[dict[str, Any]] = deque(maxlen=32)
+        self._announce_lock = asyncio.Lock()
+        self.app = web.Application(middlewares=[self._auth_middleware])
         self.runner = None
         self.site = None
         self._setup_routes()
+
+    @staticmethod
+    def _expected_token() -> str:
+        return (
+            os.environ.get("VOICE_IPC_TOKEN", "").strip()
+            or os.environ.get("OPEN_XIAOAI_TOKEN", "").strip()
+        )
+
+    @web.middleware
+    async def _auth_middleware(self, request: web.Request, handler):
+        if request.path == "/api/health":
+            return await handler(request)
+        expected = self._expected_token()
+        if expected:
+            auth = request.headers.get("Authorization", "")
+            tok = auth[7:].strip() if auth.startswith("Bearer ") else request.headers.get("X-Voice-Token", "").strip()
+            if tok != expected:
+                return web.json_response({"success": False, "error": "Unauthorized"}, status=401)
+        return await handler(request)
 
     def _setup_routes(self):
         """Setup API routes"""
@@ -39,6 +84,9 @@ class APIServer:
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
         self.app.router.add_get("/api/health", self.handle_health)
+        # Arbitrated proactive announcement queue (Doubao 3.0 + quiet-hours + AirPlay ducking)
+        self.app.router.add_post("/api/announce", self.handle_announce)
+        self.app.router.add_get("/api/announce/queue", self.handle_announce_queue)
         # TTS endpoints
         self.app.router.add_post("/api/tts/doubao", self.handle_tts_doubao)
         self.app.router.add_get("/api/tts/doubao_voices", self.handle_tts_voices)
@@ -383,9 +431,80 @@ class APIServer:
             "success": True,
             "data": {
                 "status": "healthy",
-                "speaker_ready": get_speaker() is not None
+                "speaker_ready": get_speaker() is not None,
+                "announce_queue_len": len(self._announce_queue),
             }
         })
+
+    async def handle_announce_queue(self, request: web.Request) -> web.Response:
+        """GET /api/announce/queue — inspect deferred announcements."""
+        return web.json_response({"success": True, "queue": list(self._announce_queue)})
+
+    async def handle_announce(self, request: web.Request) -> web.Response:
+        """POST /api/announce — arbitrated proactive Doubao 3.0 announcement.
+
+        Respects quiet hours, active conversation state, and AirPlay 2 ducking.
+        """
+        try:
+            data = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return web.json_response({"success": False, "error": "Missing required field: text"}, status=400)
+
+        priority = str(data.get("priority") or "normal").strip().lower()
+        source = str(data.get("source") or "external").strip()
+        job_id = str(data.get("job_id") or "").strip()
+        item = {
+            "text": text,
+            "priority": priority,
+            "source": source,
+            "job_id": job_id,
+            "queued_at": time.time(),
+        }
+
+        # Policy 1: Quiet hours guard (unless priority == "urgent")
+        if priority != "urgent" and is_in_quiet_hours():
+            self._announce_queue.append(item)
+            logger.info(f"[Announce] Deferred during quiet hours (job={job_id}): {text[:50]}")
+            return web.json_response(
+                {"success": True, "queued": True, "deferred_reason": "quiet_hours", "queue_len": len(self._announce_queue)},
+                status=202,
+            )
+
+        # Policy 2: Active conversation guard — defer rather than barge into live dialogue
+        xiaoai = get_xiaoai()
+        conv_active = bool(getattr(xiaoai, "is_conversation_active", lambda: False)()) if xiaoai else False
+        if conv_active and priority != "urgent":
+            self._announce_queue.append(item)
+            logger.info(f"[Announce] Deferred while conversation active (job={job_id}): {text[:50]}")
+            return web.json_response(
+                {"success": True, "queued": True, "deferred_reason": "conversation_active", "queue_len": len(self._announce_queue)},
+                status=202,
+            )
+
+        async def _deliver() -> None:
+            from core.ha import HAManager
+
+            async with self._announce_lock:
+                speaker = get_speaker()
+                ducked = False
+                try:
+                    if speaker and hasattr(speaker, "airplay_duck"):
+                        await speaker.airplay_duck(20)
+                        ducked = True
+                    await HAManager.play_response_with_tts(text)
+                finally:
+                    if ducked and speaker and hasattr(speaker, "airplay_restore"):
+                        try:
+                            await speaker.airplay_restore(100)
+                        except Exception:
+                            pass
+
+        self._create_background_task(_deliver(), name=f"announce:{job_id or source}")
+        return web.json_response({"success": True, "queued": False, "delivering": True}, status=202)
 
     async def handle_tts_doubao(self, request: web.Request) -> web.Response:
         """

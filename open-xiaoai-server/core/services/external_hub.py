@@ -1,0 +1,205 @@
+"""Thin HTTP/NDJSON client delegating cognition to the host-native Hybrid Home Hub.
+
+Keeps Fork #2 focused strictly on the hard real-time Audio Plane (OH2P 2ch AEC3,
+KWS, Smart Turn, Doubao ASR 2.0, Doubao TTS 3.0 Bidi WS, AirPlay ducking).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from typing import Any, Optional
+
+import aiohttp
+
+from core.utils.logger import logger
+
+
+class ExternalHubClient:
+    """Async streaming client for the host-native 3-track hybrid hub (default :9100)."""
+
+    _session: Optional[aiohttp.ClientSession] = None
+    last_error_kind: Optional[str] = None
+    last_should_end: bool = False
+    last_track: str = ""
+
+    @classmethod
+    def base_url(cls) -> str:
+        return os.environ.get("HUB_BASE_URL", "").strip().rstrip("/")
+
+    @classmethod
+    def token(cls) -> str:
+        return (
+            os.environ.get("HUB_API_TOKEN", "").strip()
+            or os.environ.get("VOICE_IPC_TOKEN", "").strip()
+            or os.environ.get("OPEN_XIAOAI_TOKEN", "").strip()
+        )
+
+    @classmethod
+    def is_configured(cls) -> bool:
+        return bool(cls.base_url())
+
+    @classmethod
+    def _headers(cls) -> dict[str, str]:
+        h = {"Content-Type": "application/json"}
+        tok = cls.token()
+        if tok:
+            h["Authorization"] = f"Bearer {tok}"
+        return h
+
+    @classmethod
+    async def _get_session(cls) -> aiohttp.ClientSession:
+        if cls._session is None or cls._session.closed:
+            cls._session = aiohttp.ClientSession()
+        return cls._session
+
+    @classmethod
+    async def close(cls) -> None:
+        if cls._session and not cls._session.closed:
+            await cls._session.close()
+        cls._session = None
+
+    @classmethod
+    async def _exec_speaker_action(cls, action: str, value: Any = None) -> None:
+        try:
+            from core.services.llm.tools import execute_speaker_control
+
+            await execute_speaker_control({"action": action, "value": value})
+        except Exception as exc:
+            logger.warning(f"[ExternalHub] speaker_action {action} failed: {exc}")
+
+    @classmethod
+    async def chat_stream(
+        cls,
+        text: str,
+        session_key: str = "default",
+        on_tool_start: Any = None,
+        on_sentence: Any = None,
+    ) -> Optional[str]:
+        """Stream a voice turn from the host hub over NDJSON."""
+        cls.last_error_kind = None
+        cls.last_should_end = False
+        cls.last_track = ""
+        url = cls.base_url()
+        if not url:
+            cls.last_error_kind = "request_failed"
+            return None
+
+        payload = {"text": text, "session_key": session_key or "default"}
+        final_reply = ""
+        try:
+            http = await cls._get_session()
+            timeout = aiohttp.ClientTimeout(total=45)
+            async with http.post(
+                f"{url}/v1/voice/stream",
+                json=payload,
+                headers=cls._headers(),
+                timeout=timeout,
+            ) as resp:
+                if resp.status != 200:
+                    body = (await resp.text())[:240]
+                    logger.error(f"[ExternalHub] HTTP {resp.status}: {body}")
+                    cls.last_error_kind = "request_failed"
+                    return None
+
+                async for raw in resp.content:
+                    line = raw.decode("utf-8", errors="ignore").strip()
+                    if not line:
+                        continue
+                    try:
+                        ev = json.loads(line)
+                    except Exception:
+                        continue
+                    etype = ev.get("type")
+                    if etype == "filler" and on_tool_start is not None:
+                        try:
+                            on_tool_start(ev.get("tools") or [])
+                        except Exception:
+                            pass
+                    elif etype == "clause":
+                        cl = str(ev.get("text") or "").strip()
+                        if cl and on_sentence is not None:
+                            try:
+                                on_sentence(cl)
+                            except Exception:
+                                pass
+                    elif etype == "speaker_action":
+                        act = str(ev.get("action") or "").strip()
+                        if act:
+                            asyncio.create_task(cls._exec_speaker_action(act, ev.get("value")))
+                    elif etype == "done":
+                        final_reply = str(ev.get("reply") or "").strip()
+                        cls.last_should_end = not bool(ev.get("continue_conversation", True))
+                        cls.last_track = str(ev.get("track") or "")
+                        logger.info(
+                            f"[ExternalHub] track={cls.last_track} edge={ev.get('edge_ms', 0)}ms "
+                            f"tool={ev.get('tool_ms', 0)}ms 1st={ev.get('first_speak_ms')}ms "
+                            f"total={ev.get('total_ms')}ms pt={ev.get('prompt_tokens', 0)} "
+                            f"cache={ev.get('cached_tokens', 0)} end={cls.last_should_end}: {final_reply[:80]}"
+                        )
+                    elif etype == "error":
+                        logger.error(f"[ExternalHub] Stream error: {ev.get('error')}")
+                        cls.last_error_kind = "request_failed"
+                        return None
+        except Exception as exc:
+            logger.error(f"[ExternalHub] Request failed ({url}): {type(exc).__name__}: {exc}")
+            cls.last_error_kind = "request_failed"
+            return None
+
+        if not final_reply:
+            cls.last_error_kind = "no_speech"
+            return None
+        return final_reply
+
+    @classmethod
+    async def get_recent_dialog_context(cls, session_key: str = "default", limit: int = 4) -> list[dict[str, str]]:
+        url = cls.base_url()
+        if not url:
+            return []
+        try:
+            http = await cls._get_session()
+            async with http.get(
+                f"{url}/v1/voice/context",
+                params={"session_key": session_key or "default", "limit": str(limit)},
+                headers=cls._headers(),
+                timeout=aiohttp.ClientTimeout(total=1.5),
+            ) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    return list(data.get("dialog_ctx") or [])
+        except Exception:
+            pass
+        return []
+
+    @classmethod
+    async def record_interrupted_turn(cls, session_key: str, user_text: str, spoken_reply: str = "") -> None:
+        url = cls.base_url()
+        if not url:
+            return
+        try:
+            http = await cls._get_session()
+            await http.post(
+                f"{url}/v1/voice/interrupted",
+                json={"session_key": session_key or "default", "user_text": user_text, "spoken_reply": spoken_reply},
+                headers=cls._headers(),
+                timeout=aiohttp.ClientTimeout(total=2.0),
+            )
+        except Exception:
+            pass
+
+    @classmethod
+    async def notify_session_end(cls, session_key: str = "default") -> None:
+        url = cls.base_url()
+        if not url:
+            return
+        try:
+            http = await cls._get_session()
+            await http.post(
+                f"{url}/v1/voice/session_end",
+                json={"session_key": session_key or "default"},
+                headers=cls._headers(),
+                timeout=aiohttp.ClientTimeout(total=5.0),
+            )
+        except Exception:
+            pass
