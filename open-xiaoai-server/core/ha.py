@@ -821,7 +821,7 @@ class HAManager:
     async def send(cls, text: str, wait_response: bool = True) -> Optional[str]:
         """Send text to HA / OCG and return the spoken reply (or None)."""
         full_text = text
-        if cls._rule_prompt and cls._l2_mode != "ocg_direct":
+        if cls._rule_prompt and cls._l2_mode == "ha_agent":
             full_text = text + "\n" + cls._rule_prompt
         reply, _continue = await cls.process(full_text)
         return reply
@@ -832,7 +832,7 @@ class HAManager:
     ) -> tuple[Optional[str], bool]:
         """Send text to HA / OCG and return ``(reply_text, continue_conversation)``."""
         full_text = text
-        if cls._rule_prompt and cls._l2_mode != "ocg_direct":
+        if cls._rule_prompt and cls._l2_mode == "ha_agent":
             full_text = text + "\n" + cls._rule_prompt
         return await cls.process(full_text, on_sentence=on_sentence)
 

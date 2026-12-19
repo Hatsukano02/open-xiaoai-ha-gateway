@@ -116,6 +116,61 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ExternalHubClient.last_should_end)
         self.assertEqual(ExternalHubClient.last_track, "cloud_magpie")
 
+    async def test_rule_prompt_only_appended_for_legacy_ha_agent(self):
+        from core.ha import HAManager
+
+        orig_mode, orig_rule = HAManager._l2_mode, HAManager._rule_prompt
+        try:
+            HAManager._rule_prompt = "注意：不要返回markdown"
+            for mode, expect_suffix in [("external_hub", False), ("ocg_direct", False), ("ha_agent", True)]:
+                HAManager._l2_mode = mode
+                with patch.object(HAManager, "process", new_callable=AsyncMock, return_value=("ok", True)) as mp:
+                    await HAManager.send_with_status("测试句")
+                    sent = mp.call_args.args[0]
+                    self.assertEqual("不要返回markdown" in sent, expect_suffix, msg=f"mode={mode}")
+        finally:
+            HAManager._l2_mode, HAManager._rule_prompt = orig_mode, orig_rule
+
+    async def test_wait_for_speech_separates_idle_timeout_from_unbounded_speech(self):
+        import asyncio
+        from core.ha import HAManager
+        from core.ha_conversation import HAAssistConversationController
+        from core.wakeup_session import EventManager
+
+        class _VAD:
+            sample_rate = 16000
+            min_speech_duration = 250
+            speech_frames = []
+            def resume(self, t): pass
+            def pause(self): pass
+            def _handle_speech_frame(self, f): pass
+            def _handle_silence_frame(self, f): pass
+
+        ctrl = object.__new__(HAAssistConversationController)
+        ctrl.config, ctrl.backend, ctrl.active = None, HAManager, True
+        ctrl._vad_future = ctrl._xiaoai_asr_future = ctrl._playback_token = None
+        ctrl._pending_initial_text = ctrl._pending_speech_prefix = ctrl._kws_barge_in_event = ctrl._spec_bundle = None
+        ctrl._speech_generation = 0
+        ctrl._loop = asyncio.get_running_loop()
+        ctrl._cfg = lambda k, d=None: 0.0 if k in ("listen_settle_seconds", "max_speech_seconds") else d
+
+        vad = _VAD()
+        with patch.object(HAAssistConversationController, "timeout", new=0.12), patch("core.ha_conversation.max", side_effect=lambda *a: a[1]):
+            # 1) Pure silence exceeds idle_timeout -> None
+            self.assertIsNone(await ctrl._wait_for_speech(vad))
+
+            # 2) Speech starts before idle_timeout and runs well past idle_timeout -> full PCM preserved
+            async def _speak():
+                await asyncio.sleep(0.04)
+                EventManager.on_speech(b"hello-")
+                await asyncio.sleep(0.22)
+                vad._handle_speech_frame(b"world")
+                EventManager.on_silence()
+
+            t = asyncio.create_task(_speak())
+            self.assertEqual(await ctrl._wait_for_speech(vad), b"hello-world")
+            await t
+
 
 if __name__ == "__main__":
     unittest.main()

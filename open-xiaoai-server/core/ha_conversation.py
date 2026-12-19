@@ -461,7 +461,7 @@ class HAAssistConversationController:
                     if not asr_started_ref[0]:
                         asr_session.start()
                         asr_session.feed_pcm(speech_bytes)
-                    text = await asr_session.finish(timeout=4.5)
+                    text = await asr_session.finish(timeout=8.0)
 
                 if text is None:
                     from core.services.audio.asr import ASRService
@@ -906,8 +906,13 @@ class HAAssistConversationController:
         from core.wakeup_session import EventManager
 
         settle = max(0.0, float(self._cfg("listen_settle_seconds", 0.3) or 0))
+        idle_timeout = max(1.0, float(self.timeout))
+        # Active speech safety ceiling defaults to 300s (5 min): plenty for multi-minute
+        # monologues while still bounding runaway continuous room noise (0 = unbounded).
+        max_speech_seconds = float(self._cfg("max_speech_seconds", 300.0) or 0.0)
 
         self._vad_future = self._loop.create_future()
+        speech_started_event = asyncio.Event()
         recording_frames: list[bytes] = []
         is_recording = False
         # Silence events during the settle window are expected (room echo
@@ -937,6 +942,8 @@ class HAAssistConversationController:
             armed = True
             recording_frames.append(speech_buffer)
             is_recording = True
+            if self._loop is not None:
+                self._loop.call_soon_threadsafe(speech_started_event.set)
             _push_asr_chunk(speech_buffer)
             logger.debug(
                 f"VAD speech detected, buffer size: {len(speech_buffer)}",
@@ -1048,7 +1055,9 @@ class HAAssistConversationController:
                     and not smart_turn_checked
                     and trailing_silence_frames == smart_turn_trigger_frames
                 ):
-                    pcm_snapshot = b"".join(recording_frames)
+                    # SmartTurn v3.2 only inspects the trailing 8s; slice frames for O(1) cost
+                    # even during multi-minute monologues.
+                    pcm_snapshot = b"".join(recording_frames[-260:])
                     if len(pcm_snapshot) >= 15360:  # >= 480ms audio
                         smart_turn_checked = True
                         eval_gen = self._speech_generation
@@ -1065,19 +1074,35 @@ class HAAssistConversationController:
         vad._handle_speech_frame = _recording_speech_frame
         vad._handle_silence_frame = _recording_silence_frame
 
+        async def _await_recording_completion() -> bytes | None:
+            """Wait naturally for EoT (unbounded by default; optional cap flushes instead of discarding)."""
+            if max_speech_seconds <= 0:
+                return await self._vad_future
+            try:
+                return await asyncio.wait_for(self._vad_future, timeout=max_speech_seconds)
+            except asyncio.TimeoutError:
+                vad.pause()
+                captured = b"".join(recording_frames)
+                if captured:
+                    logger.info(
+                        f"⏱️ 单轮讲话达到配置上限 {max_speech_seconds:.0f}s，提交已录音频识别 ({len(captured)} bytes)",
+                        module=self.LOG_MODULE,
+                    )
+                    return captured
+                return None
+
         try:
             if initial_prefix:
                 # Continuing directly from a barge-in interruption: user is
-                # already speaking, so immediately record until silence.
+                # already speaking, so immediately record with the full active
+                # speech budget (never killed by idle_timeout!).
                 armed = True
                 is_recording = True
+                speech_started_event.set()
                 recording_frames.append(initial_prefix)
                 _push_asr_chunk(initial_prefix)
                 vad.resume("silence")
-                result = await asyncio.wait_for(
-                    self._vad_future, timeout=self.timeout
-                )
-                return result
+                return await _await_recording_completion()
 
             if settle > 0:
                 # Phase 1: settle. Run the VAD in "silence" target so any
@@ -1097,24 +1122,47 @@ class HAAssistConversationController:
                     # first words are preserved.
                     armed = True
                     is_recording = True
+                    speech_started_event.set()
                     recording_frames.append(settle_speech)
                     _push_asr_chunk(settle_speech)
                     vad.resume("silence")
-                    result = await asyncio.wait_for(
-                        self._vad_future, timeout=self.timeout
-                    )
-                    return result
+                    return await _await_recording_completion()
                 # Phase 2: normal speech capture (fresh start, stale audio
                 # cleared by resume()).
                 vad.resume("speech")
             else:
                 vad.resume("speech")
 
-            result = await asyncio.wait_for(self._vad_future, timeout=self.timeout)
-            return result
+            # Phase A: Idle listen wait (counts ONLY while waiting for user to start speaking).
+            # Race against _vad_future in case a very brief utterance already resolved both hooks.
+            start_waiter = asyncio.create_task(speech_started_event.wait())
+            done, _pending = await asyncio.wait(
+                {start_waiter, self._vad_future},
+                timeout=idle_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not start_waiter.done():
+                start_waiter.cancel()
+                try:
+                    await start_waiter
+                except asyncio.CancelledError:
+                    pass
+            if not done:
+                logger.info(
+                    f"⏳ 连续对话空闲等待超时 ({idle_timeout:.0f}s 无开口)，准备收麦",
+                    module=self.LOG_MODULE,
+                )
+                vad.pause()
+                return None
+            if self._vad_future.done():
+                return self._vad_future.result()
+
+            # Phase B: User is actively speaking — grant full active recording budget
+            # independent of idle_timeout so long explanations/lists are never dropped!
+            return await _await_recording_completion()
 
         except asyncio.TimeoutError:
-            logger.debug("VAD timeout, no speech detected", module=self.LOG_MODULE)
+            logger.info("⏳ VAD 等待超时，无语音输入", module=self.LOG_MODULE)
             vad.pause()
             return None
 
