@@ -171,6 +171,54 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(await ctrl._wait_for_speech(vad), b"hello-world")
             await t
 
+    def test_floor_controller_duck_recover_and_semantic_commit(self):
+        from core.services.audio.floor_controller import FloorController, is_backchannel_utterance
+
+        # Backchannel coverage includes '好嘞' / '哈哈对对对' / '咳咳' but NEVER '不对' / '等等'
+        self.assertTrue(is_backchannel_utterance("哦，好嘞。"))
+        self.assertTrue(is_backchannel_utterance("哈哈，对对对"))
+        self.assertTrue(is_backchannel_utterance("咳咳"))
+        self.assertFalse(is_backchannel_utterance("不对，关客厅灯"))
+        self.assertFalse(is_backchannel_utterance("等等，别说了"))
+
+        frame = b"\x10\x00" * 512
+
+        # 1) Backchannel '哦好嘞' -> ducks at 160ms, recovers cleanly on silence without interrupting
+        fc_bc = FloorController(transcribe_fn=lambda _pcm, _sr: "哦，好嘞。", duck_frames=5, asr_interval_frames=8, silence_recover_frames=6)
+        actions = []
+        for _ in range(7):
+            actions.append(fc_bc.feed_frame(frame, 0.9, 1500.0).action)
+        self.assertIn("duck", actions)
+        self.assertEqual(fc_bc.state, FloorController.ATTENTIVE_DUCK)
+        rec = None
+        for _ in range(6):
+            rec = fc_bc.feed_frame(frame, 0.05, 50.0)
+        self.assertEqual(rec.action, "recover")
+        self.assertEqual(rec.reason, "recovered_backchannel")
+        self.assertEqual(fc_bc.state, FloorController.SPEAKING)
+
+        # 2) Substantive barge-in -> ducks at 160ms, commits on first rolling check with full pre-roll PCM
+        fc_bi = FloorController(transcribe_fn=lambda _pcm, _sr: "先帮我把灯关掉", duck_frames=5, asr_interval_frames=8)
+        for _ in range(5):
+            d = fc_bi.feed_frame(frame, 0.9, 1800.0)
+        self.assertEqual(d.action, "duck")
+        commit = None
+        for _ in range(8):
+            commit = fc_bi.feed_frame(frame, 0.9, 1800.0)
+        self.assertEqual(commit.action, "commit")
+        self.assertEqual(commit.reason, "floor_take")
+        self.assertTrue(len(commit.prefix_pcm or b"") >= 13 * 1024)
+
+        # 3) Continuous non-speech noise ceiling -> recovers cleanly (never stuck ducked)
+        fc_noise = FloorController(transcribe_fn=lambda _pcm, _sr: "", duck_frames=5, asr_interval_frames=8, max_duck_frames=20)
+        for _ in range(25):
+            d = fc_noise.feed_frame(frame, 0.85, 1200.0)
+            if d.action == "recover":
+                break
+        self.assertEqual(d.action, "recover")
+        self.assertEqual(d.reason, "recovered_noise_ceiling")
+        self.assertEqual(fc_noise.state, FloorController.SPEAKING)
+
 
 if __name__ == "__main__":
     unittest.main()

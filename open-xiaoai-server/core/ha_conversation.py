@@ -106,20 +106,7 @@ def _load_send_sound() -> bytes | None:
 _NOTIFY_PCM = _load_notify_sound()
 _SEND_PCM = _load_send_sound()
 from core.utils.logger import logger
-
-
-_BACKCHANNEL_RE = re.compile(
-    r"^(?:嗯+|哦+|啊+|对+|好+|哈+|嘻+|是吗|是嘛|真的吗|真的假的|行|懂了|了解|ok|okay|yeah|uh-huh)[呀啊嘛吧呢哦啦]*$",
-    re.IGNORECASE,
-)
-
-
-def is_backchannel_utterance(text: str) -> bool:
-    """Return True if a brief mid-playback utterance is a friendly backchannel, not an interruption."""
-    cleaned = re.sub(r"[\s，。！？、,.!?~～]+", "", (text or "").strip())
-    if not cleaned or len(cleaned) > 6:
-        return False
-    return bool(_BACKCHANNEL_RE.match(cleaned))
+from core.services.audio.floor_controller import FloorController, is_backchannel_utterance
 
 
 def _compute_utterance_prosody(
@@ -1336,6 +1323,7 @@ class HAAssistConversationController:
         stop_monitor = threading.Event()
         barge_in_event = asyncio.Event()
         barge_in_state: dict[str, object] = {"triggered": False, "prefix": None}
+        duck_gain_ref: list[float] = [1.0]
         # Timestamp when first real PCM chunk hits speaker (grace_ms starts HERE, not before TTFA!)
         playback_started_at: list[float] = [0.0]
 
@@ -1382,46 +1370,26 @@ class HAAssistConversationController:
                 )
                 try:
                     isolated_vad.reset_states()
-                    pre_buf: deque[bytes] = deque(maxlen=25)
-                    snippet_frames: list[bytes] = []
                     grace_s = grace_ms / 1000.0
-                    needed_frames = max(4, min_speech_ms // 32)
-                    bc_filter_on = os.environ.get(
-                        "BARGE_IN_BACKCHANNEL_FILTER", "1"
-                    ).strip().lower() not in ("0", "false", "no", "off")
-                    # Hard-cut without waiting for ASR requires BOTH high VAD confidence
-                    # and sustained/strong voice so borderline residual echo (e.g. vad=0.53)
-                    # goes through 21ms ASR verification instead of killing playback!
-                    hard_cut_frames = max(needed_frames + 6, 14)  # >= 448ms sustained speech
-                    strong_cut_frames = max(needed_frames + 2, 8)  # >= 256ms high-confidence voice
-                    strong_vad_thr = max(0.75, vad_thr + 0.20)
-                    strong_rms_thr = max(750.0, min_rms * 3.0)
-                    speech_hits = 0
-                    strong_hits = 0
-                    miss_streak = 0
+                    from core.services.audio.asr import ASRService
 
-                    def _trigger_barge_in(prob_val: float, rms_val: float, dur_ms: int, parsed_text: str | None = None):
-                        logger.info(
-                            f"✋ 检测到插话打断 (vad={prob_val:.2f}, rms={rms_val:.0f}, dur={dur_ms}ms)",
-                            module=self.LOG_MODULE,
-                        )
-                        barge_in_state["triggered"] = True
-                        if parsed_text:
-                            self._pending_initial_text = parsed_text
-                            barge_in_state["prefix"] = None
-                        else:
-                            barge_in_state["prefix"] = b"".join(pre_buf)
-                        if token_snapshot is not None:
-                            open_xiaoai_server.stop_tts_playback(token_snapshot)
-                        if loop_ref:
-                            loop_ref.call_soon_threadsafe(barge_in_event.set)
+                    floor_ctrl = FloorController(
+                        transcribe_fn=ASRService.asr,
+                        vad_threshold=vad_thr,
+                        min_rms=min_rms,
+                        duck_frames=max(5, min_speech_ms // 32),
+                        asr_interval_frames=8,
+                        silence_recover_frames=10,
+                        max_duck_frames=45,
+                        pre_roll_frames=12,
+                        duck_gain=0.32,
+                    )
 
                     while not stop_monitor.is_set():
                         frame = stream.read(512)
                         if len(frame) != 1024:
                             time.sleep(0.01)
                             continue
-                        pre_buf.append(frame)
                         # Wait until speaker actually emits first PCM chunk + AEC3 transient grace window
                         t_start = playback_started_at[0]
                         if t_start == 0.0 or (time.monotonic() - t_start) < grace_s:
@@ -1430,54 +1398,37 @@ class HAAssistConversationController:
                         arr = np.frombuffer(frame, dtype=np.int16)
                         rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
                         prob = isolated_vad(frame, 16000) or 0.0 if rms >= min_rms else 0.0
-                        if rms >= min_rms and prob >= vad_thr:
-                            speech_hits += 1
-                            if rms >= strong_rms_thr and prob >= strong_vad_thr:
-                                strong_hits += 1
-                            miss_streak = 0
-                            snippet_frames.append(frame)
+                        decision = floor_ctrl.feed_frame(frame, prob, rms)
 
-                            if not bc_filter_on and speech_hits >= needed_frames:
-                                _trigger_barge_in(prob, rms, speech_hits * 32)
-                                break
-                            if bc_filter_on and (
-                                (speech_hits >= hard_cut_frames and prob >= max(0.65, vad_thr + 0.10))
-                                or strong_hits >= strong_cut_frames
-                            ):
-                                _trigger_barge_in(prob, rms, speech_hits * 32)
-                                break
-                        else:
-                            miss_streak += 1
-                            if (
-                                bc_filter_on
-                                and needed_frames <= speech_hits < hard_cut_frames
-                                and miss_streak == 4
-                            ):
-                                # Brief utterance ended -> verify with ~21ms local ASR!
-                                try:
-                                    from core.services.audio.asr import ASRService
-
-                                    bc_text = ASRService.asr(b"".join(snippet_frames), 16000)
-                                except Exception:
-                                    bc_text = ""
-                                if not bc_text or is_backchannel_utterance(bc_text):
-                                    logger.info(
-                                        f"💬 识别为友好附和/残余回声 ({bc_text or '空'})，保持播报不断流",
-                                        module=self.LOG_MODULE,
-                                    )
-                                    speech_hits = 0
-                                    strong_hits = 0
-                                    snippet_frames.clear()
-                                else:
-                                    _trigger_barge_in(prob, rms, speech_hits * 32, parsed_text=bc_text)
-                                    break
-                            elif miss_streak >= 4:
-                                speech_hits = 0
-                                strong_hits = 0
-                                snippet_frames.clear()
+                        if decision.action == "duck":
+                            duck_gain_ref[0] = decision.gain
+                            logger.info(
+                                f"👂 检测到开口 (vad={prob:.2f}, rms={rms:.0f}, dur={decision.dur_ms}ms)，柔降播报音量等待语义确认",
+                                module=self.LOG_MODULE,
+                            )
+                        elif decision.action == "recover":
+                            duck_gain_ref[0] = 1.0
+                            logger.info(
+                                f"💬 语义门控判定为 {decision.reason} ({decision.text or '非语音'})，恢复原音量不断流",
+                                module=self.LOG_MODULE,
+                            )
+                        elif decision.action == "commit":
+                            duck_gain_ref[0] = 0.0
+                            logger.info(
+                                f"✋ 语义打断确认 ({decision.reason}, dur={decision.dur_ms}ms, text={decision.text!r})",
+                                module=self.LOG_MODULE,
+                            )
+                            barge_in_state["triggered"] = True
+                            barge_in_state["prefix"] = decision.prefix_pcm
+                            if token_snapshot is not None:
+                                open_xiaoai_server.stop_tts_playback(token_snapshot)
+                            if loop_ref:
+                                loop_ref.call_soon_threadsafe(barge_in_event.set)
+                            break
                 except Exception as exc:
                     logger.debug(f"Barge-in monitor error: {exc}", module=self.LOG_MODULE)
                 finally:
+                    duck_gain_ref[0] = 1.0
                     stream.close()
                     audio.terminate()
 
@@ -1499,6 +1450,7 @@ class HAAssistConversationController:
                         barge_in_event=barge_in_event,
                         on_first_audio=_mark_playback_started,
                         on_chunk_sent=spoken_chunks.append if spoken_chunks is not None else None,
+                        gain_provider=lambda: duck_gain_ref[0],
                     )
                     if used_bidi:
                         return

@@ -27,9 +27,23 @@ import time
 from dataclasses import dataclass
 from typing import Any, Optional
 
+import numpy as np
 import aiohttp
 
 from core.utils.logger import logger
+
+
+def _scale_pcm16(pcm: bytes, gain: float) -> bytes:
+    """Apply real-time linear gain (e.g. 0.32 for -10 dB attentive duck) to int16 PCM."""
+    if not pcm or 0.99 <= gain <= 1.01:
+        return pcm
+    even = len(pcm) - (len(pcm) % 2)
+    if even <= 0:
+        return pcm
+    arr = np.frombuffer(pcm[:even], dtype=np.int16).astype(np.float32)
+    np.multiply(arr, gain, out=arr)
+    np.clip(arr, -32768.0, 32767.0, out=arr)
+    return arr.astype(np.int16).tobytes()
 
 TTS3_WS_URL_PREFIX = "wss://voice.cn-beijing.volces.com/api/v3/text-to-speech"
 TTS3_HTTP_URL_PREFIX = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech"
@@ -265,6 +279,7 @@ class DoubaoBidiSession:
         barge_in_event: asyncio.Event,
         on_first_audio=None,
         on_chunk_sent=None,
+        gain_provider=None,
     ) -> bool:
         """Consume text chunks from `sentence_queue` and pipe PCM live to Rust PcmStreamPlayer.
 
@@ -310,14 +325,15 @@ class DoubaoBidiSession:
                                 except Exception:
                                     pass
                             # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
-                            # track (0ms latency, zero WS buffering, full AEC3 barge-in!).
-                            step = 9600  # 200ms @ 24kHz int16 mono
+                            # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!).
+                            step = 4800  # 100ms @ 24kHz int16 mono for responsive ducking
                             for off in range(0, len(pcm), step):
                                 if barge_in_event.is_set():
                                     break
                                 seg = pcm[off : off + step]
+                                cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
                                 self.audio_bytes += len(seg)
-                                await player.push(seg)
+                                await player.push(_scale_pcm16(seg, cur_gain))
                             logger.info(
                                 f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
                             )
@@ -378,8 +394,14 @@ class DoubaoBidiSession:
                                             on_first_audio()
                                         except Exception:
                                             pass
-                                    self.audio_bytes += len(pcm)
-                                    await player.push(pcm)
+                                    step = 4800  # 100ms slices @ 24kHz so -10dB duck/recover responds promptly
+                                    for off in range(0, len(pcm), step):
+                                        if barge_in_event.is_set():
+                                            break
+                                        seg = pcm[off : off + step]
+                                        cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
+                                        self.audio_bytes += len(seg)
+                                        await player.push(_scale_pcm16(seg, cur_gain))
                         elif ev == "final":
                             break
                         elif ev == "error":
