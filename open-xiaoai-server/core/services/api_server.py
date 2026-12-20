@@ -476,8 +476,13 @@ class APIServer:
             )
 
         # Policy 2: Active conversation guard — defer rather than barge into live dialogue
+        from core.wakeup_session import EventManager
+
         xiaoai = get_xiaoai()
-        conv_active = bool(getattr(xiaoai, "is_conversation_active", lambda: False)()) if xiaoai else False
+        conv_active = bool(
+            (getattr(xiaoai, "is_conversation_active", lambda: False)() if xiaoai else False)
+            or EventManager.is_ha_conversation_active()
+        )
         if conv_active and priority != "urgent":
             self._announce_queue.append(item)
             logger.info(f"[Announce] Deferred while conversation active (job={job_id}): {text[:50]}")
@@ -486,26 +491,25 @@ class APIServer:
                 status=202,
             )
 
-        async def _deliver() -> None:
-            from core.ha import HAManager
+        open_followup = bool(data.get("open_followup_mic", True))
+        raw_mode = str(data.get("mode") or "").strip().lower()
+        mode = raw_mode if raw_mode in ("announce", "start_conversation") else ("start_conversation" if open_followup else "announce")
+        followup_timeout = max(3, int(data.get("followup_timeout", 8) or 8))
 
+        async def _deliver() -> None:
             async with self._announce_lock:
-                speaker = get_speaker()
-                ducked = False
-                try:
-                    if speaker and hasattr(speaker, "airplay_duck"):
-                        await speaker.airplay_duck(20)
-                        ducked = True
-                    await HAManager.play_response_with_tts(text)
-                finally:
-                    if ducked and speaker and hasattr(speaker, "airplay_restore"):
-                        try:
-                            await speaker.airplay_restore(100)
-                        except Exception:
-                            pass
+                await EventManager.start_proactive_conversation(
+                    text,
+                    mode=mode,
+                    open_followup_mic=open_followup,
+                    followup_timeout=followup_timeout,
+                )
 
         self._create_background_task(_deliver(), name=f"announce:{job_id or source}")
-        return web.json_response({"success": True, "queued": False, "delivering": True}, status=202)
+        return web.json_response(
+            {"success": True, "queued": False, "delivering": True, "mode": mode, "followup_timeout": followup_timeout},
+            status=202,
+        )
 
     async def handle_tts_doubao(self, request: web.Request) -> web.Response:
         """

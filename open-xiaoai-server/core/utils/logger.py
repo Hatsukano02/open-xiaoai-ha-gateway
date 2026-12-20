@@ -100,11 +100,17 @@ class AppLogger:
         self,
         keyword: str,
         speech_prob: Optional[float] = None,
+        rms: Optional[float] = None,
         module: str = "Wakeup",
     ):
         """唤醒日志"""
-        if speech_prob:
-            message = f"🔥 触发唤醒: {keyword} (speech_prob: {speech_prob:.2f})"
+        metrics = []
+        if speech_prob is not None:
+            metrics.append(f"vad={speech_prob:.2f}")
+        if rms is not None:
+            metrics.append(f"rms={rms:.0f}")
+        if metrics:
+            message = f"🔥 触发唤醒: {keyword} ({', '.join(metrics)})"
         else:
             message = f"🔥 触发唤醒: {keyword}"
         self.info(message, module=module)

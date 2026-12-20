@@ -47,6 +47,7 @@ def _scale_pcm16(pcm: bytes, gain: float) -> bytes:
 
 TTS3_WS_URL_PREFIX = "wss://voice.cn-beijing.volces.com/api/v3/text-to-speech"
 TTS3_HTTP_URL_PREFIX = "https://voice.cn-beijing.volces.com/api/v3/text-to-speech"
+_BARGE_SENTINEL = object()
 
 
 @dataclass(frozen=True)
@@ -161,11 +162,21 @@ class DoubaoBidiSession:
         self._ws: Optional[aiohttp.ClientWebSocketResponse] = None
         self._ready_event = asyncio.Event()
         self._ready_ok = False
+        self._ready_at: Optional[float] = None
         self._connect_task: Optional[asyncio.Task] = None
         self._closed = False
         self.first_audio_ms: Optional[int] = None
         self.audio_bytes: int = 0
+        self._ws_audio_bytes: int = 0
         self._first_text_sent_at: Optional[float] = None
+        self.unplayed_chunks: list[str] = []
+        self.eof_seen: bool = False
+        try:
+            self.max_idle_before_first_text_s: float = float(
+                os.environ.get("DOUBAO_TTS_WS_MAX_IDLE_S", "6.0") or "6.0"
+            )
+        except (TypeError, ValueError):
+            self.max_idle_before_first_text_s = 6.0
 
     @classmethod
     async def _get_http_session(cls) -> aiohttp.ClientSession:
@@ -222,7 +233,8 @@ class DoubaoBidiSession:
                 data = json.loads(msg.data)
                 if data.get("event") == "ready":
                     self._ready_ok = True
-                    ms = int((time.monotonic() - t0) * 1000)
+                    self._ready_at = time.monotonic()
+                    ms = int((self._ready_at - t0) * 1000)
                     logger.debug(
                         f"[TTS-Bidi] Pre-warmed WS ready in {ms}ms "
                         f"(speaker={self.speaker}, speed={self.speed:.2f}, vol={self.volume:.2f})"
@@ -247,6 +259,30 @@ class DoubaoBidiSession:
         except asyncio.TimeoutError:
             return False
         return self._ready_ok and self._ws is not None and not self._ws.closed
+
+    async def ensure_fresh_ready(self, timeout: float = 5.0) -> bool:
+        """Ensure WS is open and not aged past Volcengine's idle timeout before sending the 1st text."""
+        ok = await self.wait_ready(timeout=timeout)
+        if self._first_text_sent_at is not None:
+            return ok
+        stale = False
+        idle_s = 0.0
+        if ok and self._ready_at is not None and self.max_idle_before_first_text_s > 0:
+            idle_s = time.monotonic() - self._ready_at
+            stale = idle_s >= self.max_idle_before_first_text_s
+        if ok and not stale and self._ws is not None and not self._ws.closed:
+            return True
+        if stale:
+            logger.info(
+                f"[TTS-Bidi] Pre-warmed WS idle {idle_s:.1f}s (>= {self.max_idle_before_first_text_s:.1f}s); refreshing connection"
+            )
+        await self.abort()
+        self._closed = False
+        self._ready_ok = False
+        self._ready_at = None
+        self._ready_event = asyncio.Event()
+        self._connect_task = asyncio.create_task(self._connect_and_init())
+        return await self.wait_ready(timeout=timeout)
 
     async def send_text(self, text: str) -> bool:
         chunk = (text or "").strip()
@@ -283,67 +319,130 @@ class DoubaoBidiSession:
     ) -> bool:
         """Consume text chunks from `sentence_queue` and pipe PCM live to Rust PcmStreamPlayer.
 
-        Returns True if any audio was played (or cleanly cancelled via barge-in),
-        False if WS could not start so caller should fall back to standard TTS.
+        Preserves any consumed-but-unplayed text chunks in `self.unplayed_chunks` and records
+        `self.eof_seen` so the caller can replay them cleanly via HTTP TTS if WS fails before
+        producing any audio (never drops text, never deadlocks on an already-drained queue).
+
+        Returns True if WS audio was played (or cleanly cancelled via barge-in, or only cached
+        fillers were queued with no text), False if WS failed with 0 WS audio bytes so caller
+        should replay `unplayed_chunks` (and remaining queue if `not eof_seen`) via HTTP TTS.
         """
         import open_xiaoai_server
-
-        if not await self.wait_ready():
-            return False
 
         player = open_xiaoai_server.PcmStreamPlayer(
             sample_rate=self.sample_rate,
             playback_token=playback_token,
         )
         sent_any_text = False
+        played_cached_filler = False
+
+        async def _next_queue_item():
+            get_task = asyncio.create_task(sentence_queue.get())
+            barge_task = asyncio.create_task(barge_in_event.wait())
+            done, pending = await asyncio.wait(
+                {get_task, barge_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+            if barge_in_event.is_set():
+                return _BARGE_SENTINEL
+            return get_task.result()
+
+        async def _push_cached_filler(chunk: CachedPcmChunk) -> None:
+            nonlocal played_cached_filler
+            pcm = chunk.pcm
+            if not pcm:
+                return
+            played_cached_filler = True
+            if self.audio_bytes == 0 and on_first_audio is not None:
+                try:
+                    on_first_audio()
+                except Exception:
+                    pass
+            # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
+            # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!).
+            step = 4800  # 100ms @ 24kHz int16 mono for responsive ducking
+            for off in range(0, len(pcm), step):
+                if barge_in_event.is_set():
+                    break
+                seg = pcm[off : off + step]
+                cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
+                self.audio_bytes += len(seg)
+                await player.push(_scale_pcm16(seg, cur_gain))
+            logger.info(
+                f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
+            )
+            if on_chunk_sent is not None and chunk.text:
+                try:
+                    on_chunk_sent(chunk.text)
+                except Exception:
+                    pass
+
+        # Phase 1: Play any leading CachedPcmChunk fillers BEFORE touching the WS so
+        # slow cloud waits never age out the WS before the first real text arrives.
+        first_text: Optional[str] = None
+        while not barge_in_event.is_set():
+            item = await _next_queue_item()
+            if item is _BARGE_SENTINEL:
+                player.close_input()
+                await self.abort()
+                return True
+            if item is None:
+                self.eof_seen = True
+                break
+            if isinstance(item, CachedPcmChunk):
+                await _push_cached_filler(item)
+                continue
+            if isinstance(item, str) and item.strip():
+                first_text = item
+                break
+
+        if first_text is None:
+            player.close_input()
+            if not barge_in_event.is_set() and played_cached_filler:
+                await player.finish()
+            await self.abort()
+            return played_cached_filler or barge_in_event.is_set()
+
+        # First real text arrived: record it for lossless fallback replay, then ensure a fresh WS!
+        self.unplayed_chunks.append(first_text)
+        if not await self.ensure_fresh_ready():
+            player.close_input()
+            if not barge_in_event.is_set() and played_cached_filler:
+                await player.finish()
+            await self.abort()
+            return barge_in_event.is_set()
+
         ws = self._ws
         assert ws is not None
 
         async def _sender() -> None:
             nonlocal sent_any_text
             try:
+                ok = await self.send_text(first_text)
+                if not ok:
+                    return
+                sent_any_text = True
+                if on_chunk_sent is not None:
+                    try:
+                        on_chunk_sent(first_text)
+                    except Exception:
+                        pass
+
                 while not barge_in_event.is_set():
-                    get_task = asyncio.create_task(sentence_queue.get())
-                    barge_task = asyncio.create_task(barge_in_event.wait())
-                    done, pending = await asyncio.wait(
-                        {get_task, barge_task},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                    for p in pending:
-                        p.cancel()
-                    if barge_in_event.is_set():
+                    chunk = await _next_queue_item()
+                    if chunk is _BARGE_SENTINEL:
                         break
-                    chunk = get_task.result()
                     if chunk is None:
+                        self.eof_seen = True
                         break
                     if isinstance(chunk, CachedPcmChunk):
-                        pcm = chunk.pcm
-                        if pcm:
-                            if self.audio_bytes == 0 and on_first_audio is not None:
-                                try:
-                                    on_first_audio()
-                                except Exception:
-                                    pass
-                            # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
-                            # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!).
-                            step = 4800  # 100ms @ 24kHz int16 mono for responsive ducking
-                            for off in range(0, len(pcm), step):
-                                if barge_in_event.is_set():
-                                    break
-                                seg = pcm[off : off + step]
-                                cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
-                                self.audio_bytes += len(seg)
-                                await player.push(_scale_pcm16(seg, cur_gain))
-                            logger.info(
-                                f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
-                            )
-                            if on_chunk_sent is not None and chunk.text:
-                                try:
-                                    on_chunk_sent(chunk.text)
-                                except Exception:
-                                    pass
+                        await _push_cached_filler(chunk)
                         continue
                     if isinstance(chunk, str) and chunk.strip():
+                        if self._ws_audio_bytes == 0:
+                            self.unplayed_chunks.append(chunk)
                         ok = await self.send_text(chunk)
                         if not ok:
                             break
@@ -381,13 +480,15 @@ class DoubaoBidiSession:
                             if b64:
                                 pcm = base64.b64decode(b64)
                                 if pcm:
+                                    if self._ws_audio_bytes == 0:
+                                        self.unplayed_chunks.clear()
                                     if self.first_audio_ms is None and self._first_text_sent_at:
                                         self.first_audio_ms = int(
                                             (time.monotonic() - self._first_text_sent_at) * 1000
                                         )
                                         logger.info(
                                             f"[TTS-Bidi] First PCM chunk in {self.first_audio_ms}ms "
-                                            f"(vol={self.volume:.2f}, speed={self.speed:.2f})"
+                                            f"(vol={self.volume:.2f}, speed={self.speed:.2f}, ins={self.instructions})"
                                         )
                                     if self.audio_bytes == 0 and on_first_audio is not None:
                                         try:
@@ -401,6 +502,7 @@ class DoubaoBidiSession:
                                         seg = pcm[off : off + step]
                                         cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
                                         self.audio_bytes += len(seg)
+                                        self._ws_audio_bytes += len(seg)
                                         await player.push(_scale_pcm16(seg, cur_gain))
                         elif ev == "final":
                             break
@@ -422,12 +524,12 @@ class DoubaoBidiSession:
             await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
             if barge_in_event.is_set():
                 player.close_input()
-            else:
+            elif self._ws_audio_bytes > 0 or played_cached_filler:
                 await player.finish()
         finally:
             await self.abort()
 
-        return self.audio_bytes > 0 or barge_in_event.is_set()
+        return self._ws_audio_bytes > 0 or barge_in_event.is_set()
 
     async def abort(self) -> None:
         if self._closed:

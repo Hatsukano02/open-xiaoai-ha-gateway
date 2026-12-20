@@ -144,7 +144,7 @@ def _compute_utterance_prosody(
             "mode": "quiet_night",
             "speed": 0.92,
             "volume": 0.72,
-            "instructions": ["轻声柔和，语速稍慢，像深夜睡前贴近聊天"],
+            "instructions": ["[whispering]", "[gentle]"],
             "user_rms": round(rms, 1),
         }
     if rms < 420.0:
@@ -152,7 +152,7 @@ def _compute_utterance_prosody(
             "mode": "soft_whisper",
             "speed": 0.95,
             "volume": 0.82,
-            "instructions": ["轻声温柔，自然放松"],
+            "instructions": ["[soft]", "[gentle]"],
             "user_rms": round(rms, 1),
         }
     if speech_rate > 5.8 and rms > 1100.0 and not is_late_night:
@@ -160,7 +160,7 @@ def _compute_utterance_prosody(
             "mode": "brisk_lively",
             "speed": 1.05,
             "volume": 1.0,
-            "instructions": ["轻快自然，亲昵松弛"],
+            "instructions": ["[cheerful]", "[warm]"],
             "user_rms": round(rms, 1),
         }
     return None
@@ -202,6 +202,8 @@ class HAAssistConversationController:
         self._spec_bundle: dict | None = None
         # Monotonic generation incremented whenever user starts or resumes speaking
         self._speech_generation: int = 0
+        # Optional one-shot idle timeout override (e.g. shorter 8s window after proactive prompt)
+        self._next_turn_timeout: int | None = None
 
     def enqueue_initial_text(self, text: str) -> None:
         """Queue a one-shot utterance captured immediately after KWS barge-in."""
@@ -286,6 +288,85 @@ class HAAssistConversationController:
         finally:
             self.stop()
 
+    async def start_proactive(
+        self,
+        text: str,
+        *,
+        mode: str = "start_conversation",
+        open_followup_mic: bool = True,
+        followup_timeout: int = 8,
+    ) -> dict:
+        """Unified full-duplex proactive speech entry (aligned with HA assist_satellite primitives).
+
+        - mode="announce" (or open_followup_mic=False): one-way playback WITH live FloorController
+          semantic barge-in; exits cleanly if uninterrupted, or seamlessly transitions into
+          multi-turn dialogue if the user interrupts mid-playback.
+        - mode="start_conversation" (with open_followup_mic=True): plays proactive message with
+          full-duplex barge-in and immediately opens a wake-word-free follow-up listening window
+          (default 8s idle timeout) upon completion.
+        """
+        clean = (text or "").strip()
+        if not clean:
+            return {"ok": False, "reason": "empty_text"}
+        if self.active:
+            logger.warning(f"[{self.LOG_MODULE}] Already active, ignoring start_proactive()")
+            return {"ok": False, "reason": "already_active"}
+
+        self.active = True
+        self._loop = asyncio.get_running_loop()
+        norm_mode = "announce" if (str(mode or "").strip().lower() == "announce" or not open_followup_mic) else "start_conversation"
+        logger.info(
+            f"📣 进入主动语音会话 (mode={norm_mode}, followup_timeout={followup_timeout}s): {clean[:60]}",
+            module=self.LOG_MODULE,
+        )
+
+        interrupted = False
+        entered_followup = False
+        try:
+            barge_in = self._barge_in_enabled()
+            if not barge_in:
+                await self._stop_recording()
+
+            sentence_queue: asyncio.Queue = asyncio.Queue()
+            sentence_queue.put_nowait(clean)
+            sentence_queue.put_nowait(None)
+
+            interrupted = await self._play_tts_stream(sentence_queue)
+            if not self.active:
+                return {"ok": True, "mode": norm_mode, "interrupted": interrupted, "entered_followup": False}
+
+            if interrupted:
+                logger.info(
+                    "🗣️ 主动播报被语义打断，无缝切入连续对话",
+                    module=self.LOG_MODULE,
+                )
+                entered_followup = True
+                await self._conversation_loop(skip_initial_cue=True)
+            elif norm_mode == "start_conversation":
+                self._next_turn_timeout = max(3, int(followup_timeout or 8))
+                logger.info(
+                    f"👂 主动播报完成，免唤醒开麦等待回复 ({self._next_turn_timeout}s)",
+                    module=self.LOG_MODULE,
+                )
+                entered_followup = True
+                if not barge_in:
+                    await self._start_recording()
+                await self._conversation_loop(skip_initial_cue=True)
+            else:
+                if not barge_in:
+                    await self._start_recording()
+            return {"ok": True, "mode": norm_mode, "interrupted": interrupted, "entered_followup": entered_followup}
+        except Exception as exc:
+            import traceback
+            logger.error(
+                f"Proactive conversation error: {type(exc).__name__}: {exc}\n"
+                f"{traceback.format_exc()}",
+                module=self.LOG_MODULE,
+            )
+            return {"ok": False, "reason": str(exc)}
+        finally:
+            self.stop()
+
     def stop(self):
         """Exit conversation mode and clean up."""
         if not self.active:
@@ -313,12 +394,12 @@ class HAAssistConversationController:
 
     # ---- conversation loop ----
 
-    async def _conversation_loop(self):
+    async def _conversation_loop(self, *, skip_initial_cue: bool = False):
         """Run VAD -> ASR -> backend -> TTS turns until exit."""
 
         barge_in_init = self._barge_in_enabled()
-        if self._pending_initial_text:
-            # One-shot wakeup: skip initial beep and go straight to answering.
+        if skip_initial_cue or self._pending_initial_text or self._pending_speech_prefix:
+            # One-shot wakeup, proactive follow-up, or barge-in continuation: skip initial beep.
             if not barge_in_init:
                 await self._start_recording()
         elif _NOTIFY_PCM:
@@ -893,7 +974,9 @@ class HAAssistConversationController:
         from core.wakeup_session import EventManager
 
         settle = max(0.0, float(self._cfg("listen_settle_seconds", 0.3) or 0))
-        idle_timeout = max(1.0, float(self.timeout))
+        override_timeout = getattr(self, "_next_turn_timeout", None)
+        self._next_turn_timeout = None
+        idle_timeout = max(1.0, float(override_timeout if override_timeout is not None else self.timeout))
         # Active speech safety ceiling defaults to 300s (5 min): plenty for multi-minute
         # monologues while still bounding runaway continuous room noise (0 = unbounded).
         max_speech_seconds = float(self._cfg("max_speech_seconds", 300.0) or 0.0)
@@ -1442,6 +1525,8 @@ class HAAssistConversationController:
         async def _run_playback():
             nonlocal last_played_text
             speaker_voice = self.backend.get_tts_speaker_for_session_key()
+            replay_chunks: list = []
+            queue_eof_seen = False
             if bidi_session is not None:
                 try:
                     used_bidi = await bidi_session.stream_to_player(
@@ -1454,13 +1539,19 @@ class HAAssistConversationController:
                     )
                     if used_bidi:
                         return
+                    replay_chunks = list(getattr(bidi_session, "unplayed_chunks", []) or [])
+                    queue_eof_seen = bool(getattr(bidi_session, "eof_seen", False))
                     logger.warning(
-                        "Doubao bidirectional WS TTS unavailable, falling back to per-clause HTTP TTS",
+                        f"Doubao bidirectional WS TTS unavailable (replay={len(replay_chunks)}, eof={queue_eof_seen}), "
+                        "falling back to per-clause HTTP TTS",
                         module=self.LOG_MODULE,
                     )
                 except Exception as exc:
+                    replay_chunks = list(getattr(bidi_session, "unplayed_chunks", []) or [])
+                    queue_eof_seen = bool(getattr(bidi_session, "eof_seen", False))
                     logger.warning(
-                        f"Doubao bidirectional WS TTS error ({exc}), falling back to HTTP TTS",
+                        f"Doubao bidirectional WS TTS error ({exc}, replay={len(replay_chunks)}, eof={queue_eof_seen}), "
+                        "falling back to HTTP TTS",
                         module=self.LOG_MODULE,
                     )
                     try:
@@ -1468,10 +1559,17 @@ class HAAssistConversationController:
                     except Exception:
                         pass
 
+            replay_idx = 0
             while True:
-                segment = await sentence_queue.get()
-                if segment is None:
+                if replay_idx < len(replay_chunks):
+                    segment = replay_chunks[replay_idx]
+                    replay_idx += 1
+                elif queue_eof_seen:
                     break
+                else:
+                    segment = await sentence_queue.get()
+                    if segment is None:
+                        break
                 if barge_in_state["triggered"]:
                     break
                 from core.services.tts.doubao_bidi import CachedPcmChunk

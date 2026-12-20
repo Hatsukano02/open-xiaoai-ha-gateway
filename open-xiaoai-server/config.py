@@ -130,9 +130,9 @@ APP_CONFIG = {
         "vad_threshold": 0.25,
     },
     "kws": {
-        "keywords_score": 0.8,
-        "keywords_threshold": 0.08,
-        "vad_threshold": 0.02,
+        "keywords_score": float(os.environ.get("KWS_KEYWORDS_SCORE", "0.8") or "0.8"),
+        "keywords_threshold": float(os.environ.get("KWS_KEYWORDS_THRESHOLD", "0.08") or "0.08"),
+        "vad_threshold": float(os.environ.get("KWS_VAD_THRESHOLD", "0.03") or "0.03"),
         "min_silence_duration": 480,
         "preroll_ms": 192,
     },
