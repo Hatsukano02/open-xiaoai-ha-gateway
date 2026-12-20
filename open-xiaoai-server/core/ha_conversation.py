@@ -107,6 +107,26 @@ _NOTIFY_PCM = _load_notify_sound()
 _SEND_PCM = _load_send_sound()
 from core.utils.logger import logger
 from core.services.audio.floor_controller import FloorController, is_backchannel_utterance
+from core.services.audio.reply_progress import ReplyProgress
+
+
+def _get_live_room_atmosphere() -> dict:
+    """Return authoritative room atmosphere from Hub WorldState (zero dead tools cache)."""
+    from core.services.external_hub import ExternalHubClient
+
+    if ExternalHubClient.is_configured():
+        atmo = ExternalHubClient.get_cached_atmosphere()
+        if atmo:
+            return atmo
+    from datetime import datetime
+
+    hour = datetime.now().hour
+    is_late_night = hour >= 23 or hour < 6
+    return {
+        "hour": hour,
+        "is_late_night": is_late_night,
+        "is_quiet_night": is_late_night,
+    }
 
 
 def _compute_utterance_prosody(
@@ -114,8 +134,12 @@ def _compute_utterance_prosody(
     text: str,
     atmosphere: dict | None = None,
 ) -> dict | None:
-    """Acoustic prosodic entrainment (Giles CAT): adapt TTS speed/volume/tone to
-    user's microphone RMS loudness, speech rate, and room quiet-night state."""
+    """Physical acoustic comfort guardrails ONLY (`quiet_night` / `soft_whisper`).
+
+    Semantic emotion (`warm` / `cheerful` / `gentle`) belongs 100% to Hub's local JEV
+    control plane; loud/fast speech is NEVER mapped to cheerfulness (users often speak
+    loudly/quickly when frustrated or urgent).
+    """
     if os.environ.get("PROSODIC_ENTRAINMENT_ENABLED", "1").strip().lower() in (
         "0",
         "false",
@@ -130,8 +154,6 @@ def _compute_utterance_prosody(
         if arr.size == 0:
             return None
         rms = float(np.sqrt(np.mean(arr * arr)))
-        duration_s = max(0.3, len(speech_bytes) / (16000.0 * 2.0))
-        speech_rate = len((text or "").strip()) / duration_s
     except Exception:
         return None
 
@@ -153,14 +175,6 @@ def _compute_utterance_prosody(
             "speed": 0.95,
             "volume": 0.82,
             "instructions": ["[soft]", "[gentle]"],
-            "user_rms": round(rms, 1),
-        }
-    if speech_rate > 5.8 and rms > 1100.0 and not is_late_night:
-        return {
-            "mode": "brisk_lively",
-            "speed": 1.05,
-            "volume": 1.0,
-            "instructions": ["[cheerful]", "[warm]"],
             "user_rms": round(rms, 1),
         }
     return None
@@ -295,6 +309,8 @@ class HAAssistConversationController:
         mode: str = "start_conversation",
         open_followup_mic: bool = True,
         followup_timeout: int = 8,
+        tts_instructions: list[str] | None = None,
+        on_playback_started=None,
     ) -> dict:
         """Unified full-duplex proactive speech entry (aligned with HA assist_satellite primitives).
 
@@ -331,7 +347,16 @@ class HAAssistConversationController:
             sentence_queue.put_nowait(clean)
             sentence_queue.put_nowait(None)
 
-            interrupted = await self._play_tts_stream(sentence_queue)
+            proactive_prosody = (
+                {"mode": "jev_proactive", "instructions": list(tts_instructions)}
+                if tts_instructions
+                else None
+            )
+            interrupted = await self._play_tts_stream(
+                sentence_queue,
+                prosody=proactive_prosody,
+                on_playback_started=on_playback_started,
+            )
             if not self.active:
                 return {"ok": True, "mode": norm_mode, "interrupted": interrupted, "entered_followup": False}
 
@@ -541,19 +566,17 @@ class HAAssistConversationController:
                     return "continue"
                 logger.user_speech(text, module=self.LOG_MODULE)
 
-        # Compute dynamic acoustic prosody (0ms, zero extra RAM)
-        from core.services.llm.tools import get_cached_room_atmosphere_sync
-
+        # Compute physical acoustic comfort guardrail from Hub WorldState atmosphere
         turn_prosody = (
             adopted_spec["prosody"]
             if adopted_spec is not None
             else _compute_utterance_prosody(
-                speech_bytes, text, get_cached_room_atmosphere_sync()
+                speech_bytes, text, _get_live_room_atmosphere()
             )
         )
         if turn_prosody:
             logger.info(
-                f"🎵 韵律趋同: mode={turn_prosody['mode']}, "
+                f"🎵 声学护栏: mode={turn_prosody['mode']}, "
                 f"rms={turn_prosody['user_rms']}, speed={turn_prosody['speed']}, "
                 f"vol={turn_prosody['volume']}",
                 module=self.LOG_MODULE,
@@ -569,11 +592,15 @@ class HAAssistConversationController:
 
         barge_in = self._barge_in_enabled()
 
-        # 3.5 L0 ultra-fast local speaker/media interception (< 10ms, offline capable)
+        # 3.5 L0 audio-floor interrupt interception (when Hub is active, volume flows through Hub ControlPlane)
         if bool(self.config.get_app_config("l0.enabled", True)):
+            from core.services.external_hub import ExternalHubClient
             from core.services.l0_router import execute_l0_action, match_l0_command
 
-            l0_action = match_l0_command(text)
+            l0_action = match_l0_command(
+                text,
+                include_volume=not ExternalHubClient.is_configured(),
+            )
             if l0_action is not None:
                 if adopted_spec is not None:
                     await self._cancel_spec_bundle(adopted_spec)
@@ -595,11 +622,12 @@ class HAAssistConversationController:
             first_chunk_ready = adopted_spec["first_chunk_ready"]
             streamed_flag = adopted_spec["streamed_flag"]
             llm_task = adopted_spec["llm_task"]
-            bidi_session = adopted_spec["bidi_session"]
+            turn_state = adopted_spec
         else:
             sentence_queue = asyncio.Queue()
             first_chunk_ready = asyncio.Event()
             streamed_flag = [False]
+            turn_state: dict = {"prosody": turn_prosody, "bidi_session": None}
 
             def _on_sentence(chunk) -> None:
                 if isinstance(chunk, str):
@@ -615,15 +643,22 @@ class HAAssistConversationController:
                     sentence_queue.put_nowait(chunk)
                     first_chunk_ready.set()
 
+            sig_params = inspect.signature(self.backend.send_with_status).parameters
             supports_streaming = (
-                "on_sentence" in inspect.signature(self.backend.send_with_status).parameters
+                "on_sentence" in sig_params
                 and not self.uses_xiaoai_asr()
                 and self.backend.get_tts_speaker_for_session_key()
                 != getattr(self.backend, "XIAOAI_TTS_SPEAKER", "xiaoai")
             )
+            supports_mood = "on_mood" in sig_params
+            on_mood_cb = self._make_mood_updater(turn_state, streamed_flag, supports_streaming)
 
             async def _run_backend():
                 try:
+                    if supports_streaming and supports_mood:
+                        return await self.backend.send_with_status(
+                            text, on_sentence=_on_sentence, on_mood=on_mood_cb
+                        )
                     if supports_streaming:
                         return await self.backend.send_with_status(
                             text, on_sentence=_on_sentence
@@ -635,11 +670,11 @@ class HAAssistConversationController:
 
             llm_task = asyncio.create_task(_run_backend())
             # Pre-warm Doubao TTS 3.0 bidirectional WebSocket IN PARALLEL with LLM TTFT!
-            bidi_session = None
             if supports_streaming and hasattr(self.backend, "build_bidi_tts_session"):
-                bidi_session = self.backend.build_bidi_tts_session(prosody=turn_prosody)
-                if bidi_session is not None:
-                    bidi_session.start_warmup()
+                bs = self.backend.build_bidi_tts_session(prosody=turn_state["prosody"])
+                if bs is not None:
+                    bs.start_warmup()
+                    turn_state["bidi_session"] = bs
 
         if not barge_in:
             await self._stop_recording()
@@ -647,22 +682,24 @@ class HAAssistConversationController:
 
         # Wait until EITHER the 1st streamed clause arrives OR the backend finishes (e.g. L1 hit / error)
         await first_chunk_ready.wait()
+        bidi_session = turn_state.get("bidi_session")
+        turn_prosody = turn_state.get("prosody")
 
         if streamed_flag[0]:
             spoken_chunks: list[str] = []
+            reply_progress = ReplyProgress(sample_rate=24000)
             interrupted = await self._play_tts_stream(
                 sentence_queue,
                 producer_task=llm_task,
                 bidi_session=bidi_session,
                 prosody=turn_prosody,
                 spoken_chunks=spoken_chunks,
+                reply_progress=reply_progress,
             )
             continue_conv = True
-            llm_was_cancelled = False
             if not llm_task.done():
                 if interrupted:
                     llm_task.cancel()
-                    llm_was_cancelled = True
                 try:
                     _resp, continue_conv = await llm_task
                 except (asyncio.CancelledError, Exception):
@@ -672,15 +709,16 @@ class HAAssistConversationController:
                     _resp, continue_conv = llm_task.result()
                 except (asyncio.CancelledError, Exception):
                     continue_conv = True
-            if interrupted and llm_was_cancelled:
+            if interrupted:
                 try:
+                    heard_text = "".join(spoken_chunks)
                     sess_key = getattr(self.backend, "_session_key", None) or "default"
                     if getattr(self.backend, "_l2_mode", "") == "external_hub":
                         from core.services.external_hub import ExternalHubClient
 
                         asyncio.create_task(
                             ExternalHubClient.record_interrupted_turn(
-                                sess_key, text, "".join(spoken_chunks)
+                                sess_key, text, heard_text
                             )
                         )
                     else:
@@ -689,7 +727,7 @@ class HAAssistConversationController:
                         OCGClient.record_interrupted_turn(
                             sess_key,
                             text,
-                            "".join(spoken_chunks),
+                            heard_text,
                         )
                 except Exception:
                     pass
@@ -857,7 +895,6 @@ class HAAssistConversationController:
             from core.services.audio.asr import ASRService
             from core.services.audio.asr.doubao_stream import doubao_asr_enabled
             from core.services.l0_router import match_l0_command
-            from core.services.llm.tools import get_cached_room_atmosphere_sync
 
             # When Doubao Streaming ASR 2.0 is primary, skip local-Paraformer speculative
             # prefill so lower-accuracy local ASR text never races into OCG.
@@ -875,7 +912,7 @@ class HAAssistConversationController:
                 # Never speculatively execute side-effecting device or speaker commands
                 return
             prosody = _compute_utterance_prosody(
-                pcm_snapshot, text, get_cached_room_atmosphere_sync()
+                pcm_snapshot, text, _get_live_room_atmosphere()
             )
         except Exception:
             return
@@ -905,15 +942,34 @@ class HAAssistConversationController:
                     sentence_queue.put_nowait(chunk)
                     first_chunk_ready.set()
 
+            sig_params = inspect.signature(self.backend.send_with_status).parameters
             supports_streaming = (
-                "on_sentence" in inspect.signature(self.backend.send_with_status).parameters
+                "on_sentence" in sig_params
                 and not self.uses_xiaoai_asr()
                 and self.backend.get_tts_speaker_for_session_key()
                 != getattr(self.backend, "XIAOAI_TTS_SPEAKER", "xiaoai")
             )
+            supports_mood = "on_mood" in sig_params
+            spec_bundle: dict = {
+                "text": text,
+                "prosody": prosody,
+                "sentence_queue": sentence_queue,
+                "first_chunk_ready": first_chunk_ready,
+                "streamed_flag": streamed_flag,
+                "llm_task": None,
+                "bidi_session": None,
+                "started_at": time.monotonic(),
+                "generation": generation,
+                "pcm_len": len(pcm_snapshot),
+            }
+            on_mood_cb = self._make_mood_updater(spec_bundle, streamed_flag, supports_streaming)
 
             async def _run_backend():
                 try:
+                    if supports_streaming and supports_mood:
+                        return await self.backend.send_with_status(
+                            text, on_sentence=_on_sentence, on_mood=on_mood_cb
+                        )
                     if supports_streaming:
                         return await self.backend.send_with_status(
                             text, on_sentence=_on_sentence
@@ -923,25 +979,14 @@ class HAAssistConversationController:
                     sentence_queue.put_nowait(None)
                     first_chunk_ready.set()
 
-            llm_task = asyncio.create_task(_run_backend())
-            bidi_session = None
+            spec_bundle["llm_task"] = asyncio.create_task(_run_backend())
             if supports_streaming and hasattr(self.backend, "build_bidi_tts_session"):
-                bidi_session = self.backend.build_bidi_tts_session(prosody=prosody)
-                if bidi_session is not None:
-                    bidi_session.start_warmup()
+                bs = self.backend.build_bidi_tts_session(prosody=spec_bundle["prosody"])
+                if bs is not None:
+                    bs.start_warmup()
+                    spec_bundle["bidi_session"] = bs
 
-            self._spec_bundle = {
-                "text": text,
-                "prosody": prosody,
-                "sentence_queue": sentence_queue,
-                "first_chunk_ready": first_chunk_ready,
-                "streamed_flag": streamed_flag,
-                "llm_task": llm_task,
-                "bidi_session": bidi_session,
-                "started_at": time.monotonic(),
-                "generation": generation,
-                "pcm_len": len(pcm_snapshot),
-            }
+            self._spec_bundle = spec_bundle
 
         self._loop.call_soon_threadsafe(_start_on_loop)
 
@@ -1378,6 +1423,46 @@ class HAAssistConversationController:
 
     # ---- TTS ----
 
+    def _make_mood_updater(
+        self,
+        state_box: dict,
+        streamed_flag: list[bool],
+        supports_streaming: bool,
+    ):
+        """Apply dynamic Hub System One TTS 3.0 emotion instructions before the 1st clause.
+
+        Acoustic safety rule: never override quiet_night / soft_whisper entrainment.
+        Swaps the pre-warmed Doubao Bidi WS asynchronously while LLM TTFT runs (0ms TTFA cost).
+        """
+        def _on_mood(mood: str, instructions: list[str]) -> None:
+            if streamed_flag[0] or not instructions:
+                return
+            cur_prosody = state_box.get("prosody") or {}
+            if cur_prosody.get("mode") in ("quiet_night", "soft_whisper"):
+                return
+            merged = dict(cur_prosody)
+            merged.setdefault("mode", f"jev_{mood or 'warm'}")
+            merged["instructions"] = list(instructions)
+            state_box["prosody"] = merged
+            logger.info(
+                f"🎭 动态语义语气: mood={mood} instructions={instructions}",
+                module=self.LOG_MODULE,
+            )
+            if supports_streaming and hasattr(self.backend, "build_bidi_tts_session"):
+                old_bs = state_box.get("bidi_session")
+                if old_bs is not None and getattr(old_bs, "instructions", None) == list(instructions):
+                    return
+                new_bs = self.backend.build_bidi_tts_session(prosody=merged)
+                if new_bs is not None:
+                    new_bs.start_warmup()
+                    state_box["bidi_session"] = new_bs
+                    if old_bs is not None:
+                        try:
+                            asyncio.create_task(old_bs.abort())
+                        except Exception:
+                            pass
+        return _on_mood
+
     async def _play_tts(self, text: str, prosody: dict | None = None) -> bool:
         """Play a single text utterance via TTS (with real-time hardware AEC barge-in)."""
         q: asyncio.Queue[str | None] = asyncio.Queue()
@@ -1392,6 +1477,8 @@ class HAAssistConversationController:
         bidi_session=None,
         prosody: dict | None = None,
         spoken_chunks: list[str] | None = None,
+        reply_progress: ReplyProgress | None = None,
+        on_playback_started=None,
     ) -> bool:
         """Play a stream of sentences sequentially under one continuous barge-in session.
 
@@ -1413,6 +1500,11 @@ class HAAssistConversationController:
         def _mark_playback_started() -> None:
             if playback_started_at[0] == 0.0:
                 playback_started_at[0] = time.monotonic()
+                if on_playback_started is not None:
+                    try:
+                        on_playback_started()
+                    except Exception:
+                        pass
 
         monitor_thread: threading.Thread | None = None
         kws_ref = None
@@ -1521,6 +1613,31 @@ class HAAssistConversationController:
             monitor_thread.start()
 
         last_played_text = ""
+        progress = reply_progress or ReplyProgress(sample_rate=24000)
+
+        def _record_sent_clause(chunk_text: str) -> None:
+            if not chunk_text:
+                return
+            progress.add_sentence(chunk_text)
+            if spoken_chunks is not None:
+                spoken_chunks.append(chunk_text)
+
+        def _finalize_interrupted_spoken() -> None:
+            if spoken_chunks is None:
+                return
+            if bidi_session is not None:
+                ws_bytes = int(getattr(bidi_session, "_ws_audio_bytes", 0) or 0)
+                if ws_bytes > 0 and progress.pushed_seconds * progress.bytes_per_second < ws_bytes:
+                    progress.add_audio_bytes(
+                        ws_bytes - int(progress.pushed_seconds * progress.bytes_per_second)
+                    )
+            t0_play = playback_started_at[0]
+            if t0_play > 0.0:
+                played_s = max(0.0, time.monotonic() - t0_play)
+                trimmed = progress.spoken_text(played_s)
+                spoken_chunks[:] = [trimmed] if trimmed else []
+            else:
+                spoken_chunks.clear()
 
         async def _run_playback():
             nonlocal last_played_text
@@ -1534,7 +1651,8 @@ class HAAssistConversationController:
                         playback_token=self._playback_token,
                         barge_in_event=barge_in_event,
                         on_first_audio=_mark_playback_started,
-                        on_chunk_sent=spoken_chunks.append if spoken_chunks is not None else None,
+                        on_chunk_sent=_record_sent_clause,
+                        on_filler_pushed=progress.add_filler_bytes,
                         gain_provider=lambda: duck_gain_ref[0],
                     )
                     if used_bidi:
@@ -1576,8 +1694,7 @@ class HAAssistConversationController:
 
                 if isinstance(segment, CachedPcmChunk):
                     last_played_text = segment.text
-                    if spoken_chunks is not None and segment.text:
-                        spoken_chunks.append(segment.text)
+                    progress.add_filler_bytes(len(segment.pcm))
                     _mark_playback_started()
                     try:
                         await open_xiaoai_server.play_pcm(
@@ -1589,15 +1706,18 @@ class HAAssistConversationController:
                         logger.warning(f"Cached PCM filler fallback failed: {exc}", module=self.LOG_MODULE)
                     continue
                 last_played_text = segment
-                if spoken_chunks is not None:
-                    spoken_chunks.append(segment)
+                _record_sent_clause(segment)
                 _mark_playback_started()
+                seg_t0 = time.monotonic()
                 ok = await self.backend.play_response_with_tts(
                     segment,
                     tts_speaker=speaker_voice,
                     playback_token=self._playback_token,
                     prosody=prosody,
                 )
+                if ok:
+                    progress.add_audio_bytes(int(max(0.1, time.monotonic() - seg_t0) * progress.bytes_per_second))
+                    progress.end_sentence()
                 if not ok and not barge_in_state["triggered"]:
                     logger.warning(
                         "TTS playback reported failure, retrying once",
@@ -1642,6 +1762,7 @@ class HAAssistConversationController:
                             pass
                     if barge_in_state["prefix"]:
                         self._pending_speech_prefix = barge_in_state["prefix"]  # type: ignore[assignment]
+                    _finalize_interrupted_spoken()
                     return True
                 # Playback finished naturally
                 barge_waiter.cancel()

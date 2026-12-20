@@ -121,11 +121,13 @@ def _normalize(text: str) -> str:
     return re.sub(r"[\s，。！？、,.!?]+", "", cleaned)
 
 
-def match_l0_command(text: str) -> Optional[L0Action]:
-    """Match a short deterministic speaker/media command.
+def match_l0_command(text: str, *, include_volume: bool = True) -> Optional[L0Action]:
+    """Match a short deterministic audio-floor command.
 
-    Returns ``None`` for anything that looks like a smart-home device control or
-    general question so it flows normally to L1 (HA local) / L2 (OCG LLM).
+    When Hub's unified ControlPlane is active (`include_volume=False`), volume commands
+    flow through Hub so WorldState, conversation context, and closed-loop receipts stay
+    100% consistent across Track 0/1/2. Only hard real-time floor interrupts (pause/stop/
+    resume/mute) stay on the Gateway audio floor.
     """
     norm = _normalize(text)
     if not norm or len(norm) > 16:
@@ -138,21 +140,22 @@ def match_l0_command(text: str) -> Optional[L0Action]:
     ):
         return None
 
-    m = _VOLUME_SET_RE.search(norm)
-    if m:
-        parsed = _parse_volume_number(m.group(1))
-        if parsed is not None:
-            vol = max(0, min(100, parsed))
-            return L0Action(kind="volume_set", value=vol, reply=f"音量已调到{vol}")
+    if include_volume:
+        m = _VOLUME_SET_RE.search(norm)
+        if m:
+            parsed = _parse_volume_number(m.group(1))
+            if parsed is not None:
+                vol = max(0, min(100, parsed))
+                return L0Action(kind="volume_set", value=vol, reply=f"音量已调到{vol}")
+
+        if any(kw in norm for kw in _VOLUME_UP_KEYWORDS):
+            return L0Action(kind="volume_up", value=10, reply="音量已调大")
+
+        if any(kw in norm for kw in _VOLUME_DOWN_KEYWORDS):
+            return L0Action(kind="volume_down", value=-10, reply="音量已调小")
 
     if any(kw == norm or norm.endswith(kw) for kw in _MUTE_KEYWORDS):
         return L0Action(kind="mute", value=0, reply=None)
-
-    if any(kw in norm for kw in _VOLUME_UP_KEYWORDS):
-        return L0Action(kind="volume_up", value=10, reply="音量已调大")
-
-    if any(kw in norm for kw in _VOLUME_DOWN_KEYWORDS):
-        return L0Action(kind="volume_down", value=-10, reply="音量已调小")
 
     if any(kw in norm for kw in _RESUME_KEYWORDS):
         return L0Action(kind="resume", reply=None)
@@ -164,12 +167,18 @@ def match_l0_command(text: str) -> Optional[L0Action]:
 
 
 async def execute_l0_action(action: L0Action, speaker) -> Optional[str]:
-    """Execute a matched L0 action directly on the speaker."""
+    """Execute a matched L0 action through SpeakerManager's single unified hardware driver."""
     if not speaker:
         return None
 
     logger.info(f"[L0] Executing local speaker command: {action}")
     try:
+        if hasattr(speaker, "execute_control"):
+            res = await speaker.execute_control(action.kind, action.value)
+            if not res.get("ok"):
+                logger.warning(f"[L0] Action {action.kind} failed: {res.get('error')}")
+                return None
+            return action.reply
         if action.kind == "pause":
             await speaker.stop_device_audio()
         elif action.kind == "resume":
@@ -184,5 +193,6 @@ async def execute_l0_action(action: L0Action, speaker) -> Optional[str]:
             await speaker.adjust_volume(action.value or -10)
     except Exception as exc:
         logger.warning(f"[L0] Action {action.kind} failed: {type(exc).__name__}: {exc}")
+        return None
 
     return action.reply

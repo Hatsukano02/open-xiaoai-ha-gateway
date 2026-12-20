@@ -28,9 +28,16 @@ class _KWS:
         self.vad_silence_frames = 0  # 静音帧计数
         self.vad_min_silence_frames = 15  # 静默超过该帧数则判定为说完
         self.vad_start_time = time.time()
-        # 192ms (6 x 32ms) 预录环形缓冲：防止 Silero VAD 起音延迟切掉短唤醒词（如 2 字「辰辰」）首字声母
-        self.vad_preroll_frames = 6
+        self._active_peak_vad = 0.0
+        self._active_peak_rms = 0.0
+        self.asr_verify_enabled = True
+        self.asr_verify_min_rms = 18.0
+        self.asr_verify_max_frames = 82  # ~2.6s @ 32ms
+        self._active_raw_frames: list[bytes] = []
+        # 320ms (10 x 32ms) 预录环形缓冲：防止远场轻声首字（如“哎/诶”）起音延迟被 Silero VAD 切掉
+        self.vad_preroll_frames = 10
         self._preroll: deque[bytes] = deque(maxlen=self.vad_preroll_frames)
+        self._raw_preroll: deque[bytes] = deque(maxlen=self.vad_preroll_frames)
         
         # 设置帧大小为 512 以兼容 Silero VAD
         self.frame_size = 512
@@ -53,37 +60,42 @@ class _KWS:
         )
         min_silence_ms = kws_config.get("min_silence_duration", 480)
         self.vad_min_silence_frames = int(min_silence_ms / self.frame_duration_ms)
-        preroll_ms = kws_config.get("preroll_ms", 192)
+        preroll_ms = kws_config.get("preroll_ms", 320)
         new_preroll_frames = max(0, int(round(preroll_ms / self.frame_duration_ms)))
         if new_preroll_frames != self.vad_preroll_frames:
             self.vad_preroll_frames = new_preroll_frames
             self._preroll = deque(self._preroll, maxlen=self.vad_preroll_frames)
+            self._raw_preroll = deque(self._raw_preroll, maxlen=self.vad_preroll_frames)
 
-        # Input gain is applied only inside the KWS pipeline (see
-        # _apply_input_gain), so boosting the mic for far-field wake words
-        # never distorts the audio used by the conversation ASR.
+        # Single-AGC audio pipeline: upstream `aec.py` already normalizes microphone audio
+        # to target_peak=18000 (16x max gain). Keep KWS input gain at 1.0 by default so loud
+        # speech is NEVER double-amplified into digital clipping.
         try:
             gain = float(
                 self.config_manager.get_app_config("audio_input.gain", 1.0)
             )
         except (TypeError, ValueError):
             gain = 1.0
-        self.input_gain = max(1.0, min(gain, 8.0))
+        self.input_gain = max(1.0, min(gain, 4.0))
+        self.asr_verify_enabled = bool(kws_config.get("asr_verify_enabled", True))
 
     def _on_config_reload(self, *_args):
         """配置重载后刷新运行时参数。"""
         self.apply_runtime_config()
 
     def _apply_input_gain(self, frames: bytes) -> bytes:
-        """Amplify frames for far-field wake-word detection."""
-        if self.input_gain <= 1.0:
+        """Apply optional peak-safe KWS gain (passthrough at default 1.0 to avoid double-AGC clipping)."""
+        if self.input_gain <= 1.01:
             return frames
-        audio_array = np.frombuffer(frames, dtype=np.int16)
+        audio_array = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
         if audio_array.size == 0:
             return frames
-        boosted = audio_array.astype(np.float32) * self.input_gain
-        audio_array = np.clip(boosted, -32768, 32767).astype(np.int16)
-        return audio_array.tobytes()
+        gain = self.input_gain
+        peak = float(np.max(np.abs(audio_array)))
+        if peak > 0.0 and peak * gain > 28000.0:
+            gain = max(1.0, 28000.0 / peak)
+        boosted = np.clip(audio_array * gain, -32768, 32767).astype(np.int16)
+        return boosted.tobytes()
 
     def start(self):
         self.audio = MyAudio.create()
@@ -113,31 +125,81 @@ class _KWS:
     def pause(self):
         self.paused = True
         self._preroll.clear()
+        self._raw_preroll.clear()
+        self._active_raw_frames.clear()
 
     def resume(self):
         self._preroll.clear()
+        self._raw_preroll.clear()
+        self._active_raw_frames.clear()
         self.paused = False
+
+    def _try_stage2_asr_verify(self, raw_frames: list[bytes], peak_vad: float, peak_rms: float) -> str | None:
+        """Stage-2 cascade wakeup verifier using already-loaded local Paraformer-int8 (~22ms, 0 extra RAM)."""
+        if not self.asr_verify_enabled or not raw_frames:
+            return None
+        if peak_rms < self.asr_verify_min_rms:
+            return None
+        # Only inspect short utterances (0.28s..2.6s); skip long ambient/TV monologues
+        n_frames = len(raw_frames)
+        if n_frames < 9 or n_frames > self.asr_verify_max_frames:
+            return None
+        try:
+            from core.services.audio.asr import ASRService
+            from core.services.audio.kws.keywords import match_wakeword_text
+
+            pcm_raw = b"".join(raw_frames)
+            arr = np.frombuffer(pcm_raw, dtype=np.int16).astype(np.float32)
+            clip_rms = float(np.sqrt(np.mean(arr * arr))) if arr.size else 0.0
+            if clip_rms < 8.0:
+                return None
+            # Peak-safe clip normalization lifts faint cross-room speech (rms=25..150) cleanly
+            gain = min(14.0, max(1.0, 2500.0 / clip_rms))
+            norm_pcm = np.clip(arr * gain, -32768, 32767).astype(np.int16).tobytes()
+
+            t0 = time.monotonic()
+            asr_text = (ASRService.asr(norm_pcm, self.sample_rate) or "").strip()
+            dt_ms = (time.monotonic() - t0) * 1000.0
+            if not asr_text:
+                return None
+
+            keywords = self.config_manager.get_app_config("wakeup.keywords", []) or []
+            matched = match_wakeword_text(asr_text, keywords)
+            if matched:
+                logger.info(
+                    f"🔥 两阶段补盲唤醒: {matched} (asr={asr_text!r}, vad={peak_vad:.2f}, rms={peak_rms:.0f}, {dt_ms:.0f}ms)",
+                    module="KWS",
+                )
+                return matched
+            logger.info(
+                f"👂 远场短语未命中唤醒 (vad={peak_vad:.2f}, rms={peak_rms:.0f}, dur={n_frames * 32}ms, asr={asr_text!r})",
+                module="KWS",
+            )
+            return None
+        except Exception as exc:
+            logger.debug(f"Stage-2 KWS ASR verify skipped: {exc}", module="KWS")
+            return None
 
     def _detection_loop(self):
         SherpaOnnx.start()
         self.stream.start_stream()
         while True:
             # 读取缓冲区音频数据
-            frames = self.stream.read(self.frame_size)
-            if len(frames) != self.frame_size * 2:
+            raw_frames = self.stream.read(self.frame_size)
+            if len(raw_frames) != self.frame_size * 2:
                 time.sleep(0.01)
                 continue
 
-            if not frames or self.paused:
+            if not raw_frames or self.paused:
                 time.sleep(0.01)
                 continue
 
             # Measure raw physical RMS before KWS gain for wakeup observability
-            raw_arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+            raw_arr = np.frombuffer(raw_frames, dtype=np.int16).astype(np.float32)
             raw_rms = float(np.sqrt(np.mean(raw_arr * raw_arr))) if raw_arr.size else 0.0
 
-            # Apply the KWS-only input gain before VAD/KWS processing.
-            frames = self._apply_input_gain(frames)
+            # Apply the KWS-only noise-gated AGC before VAD/KWS processing.
+            frames = self._apply_input_gain(raw_frames)
 
             # 先进行 VAD 检测
             speech_prob = Silero.vad(frames, self.sample_rate) or 0
@@ -149,28 +211,48 @@ class _KWS:
                 if not self.vad_active:
                     self.vad_active = True
                     self.vad_start_time = time.time()
+                    self._active_peak_vad = float(speech_prob)
+                    self._active_peak_rms = float(raw_rms)
+                    self._active_raw_frames = list(self._raw_preroll)
+                    self._raw_preroll.clear()
                     logger.debug("检测到语音，开始 KWS 检测", module="KWS")
-                    # 先补送 192ms 预录音频，保留短唤醒词首字清辅音/起音
+                    # 先补送预录音频，保留弱起音/清辅音首字
                     while self._preroll:
                         pf = self._preroll.popleft()
                         result = SherpaOnnx.kws(pf)
                         if result:
                             self._preroll.clear()
                             break
-                
+                else:
+                    if speech_prob > self._active_peak_vad:
+                        self._active_peak_vad = float(speech_prob)
+                    if raw_rms > self._active_peak_rms:
+                        self._active_peak_rms = float(raw_rms)
+
+                if len(self._active_raw_frames) <= self.asr_verify_max_frames + 1:
+                    self._active_raw_frames.append(raw_frames)
                 self.vad_silence_frames = 0
                 
                 # 只在有语音时才进行 KWS 检测
                 if not result:
                     result = SherpaOnnx.kws(frames)
                 if result:
-                    logger.wakeup(result, speech_prob=speech_prob, rms=raw_rms, module="KWS")
+                    logger.wakeup(
+                        result,
+                        speech_prob=max(float(speech_prob), self._active_peak_vad),
+                        rms=max(float(raw_rms), self._active_peak_rms),
+                        module="KWS",
+                    )
                     self.paused = True
                     self.on_message(result)
                     # 唤醒后重置状态
                     self.vad_active = False
                     self.vad_silence_frames = 0
+                    self._active_peak_vad = 0.0
+                    self._active_peak_rms = 0.0
                     self._preroll.clear()
+                    self._raw_preroll.clear()
+                    self._active_raw_frames.clear()
                     
             else:
                 # 静音处理
@@ -179,36 +261,50 @@ class _KWS:
                     
                     # 在激活状态下，允许一定的静音间隙
                     if self.vad_silence_frames <= self.vad_min_silence_frames:
+                        if len(self._active_raw_frames) <= self.asr_verify_max_frames + 1:
+                            self._active_raw_frames.append(raw_frames)
                         # 继续将音频送入 KWS，允许短暂的静音
                         result = SherpaOnnx.kws(frames)
                         if result:
-                            logger.wakeup(result, speech_prob=speech_prob, rms=raw_rms, module="KWS")
+                            logger.wakeup(
+                                result,
+                                speech_prob=max(float(speech_prob), self._active_peak_vad),
+                                rms=max(float(raw_rms), self._active_peak_rms),
+                                module="KWS",
+                            )
                             self.paused = True
                             self.on_message(result)
                             self.vad_active = False
                             self.vad_silence_frames = 0
+                            self._active_peak_vad = 0.0
+                            self._active_peak_rms = 0.0
                             self._preroll.clear()
+                            self._raw_preroll.clear()
+                            self._active_raw_frames.clear()
                     else:
-                        # 静音超过阈值，停止处理
-                        duration_ms = self.vad_silence_frames * self.frame_duration_ms
-                        active_duration_ms = (time.time() - self.vad_start_time) * 1000 if hasattr(self, 'vad_start_time') else -1
-                        logger.debug(
-                            (
-                                f"检测到持续静音（{duration_ms:.0f}ms），暂停 KWS，"
-                                f"本次 KWS 监听时长 {active_duration_ms:.0f}ms"
-                            ),
-                            module="KWS",
-                        )
+                        # 静音超过阈值，Stage 1 流式 KWS 未命中 -> 尝试 Stage 2 常驻 Paraformer 补盲核验
+                        captured = self._active_raw_frames
+                        peak_vad = self._active_peak_vad
+                        peak_rms = self._active_peak_rms
                         self.vad_active = False
                         self.vad_silence_frames = 0
-                        # Reset Sherpa stream to discard partial recognition state,
-                        # preventing leftover audio from the previous utterance
-                        # from combining with the next one.
+                        self._active_peak_vad = 0.0
+                        self._active_peak_rms = 0.0
+                        self._active_raw_frames = []
                         SherpaOnnx.reset()
-                        if self.vad_preroll_frames > 0:
+
+                        matched = self._try_stage2_asr_verify(captured, peak_vad, peak_rms)
+                        if matched:
+                            self.paused = True
+                            self.on_message(matched)
+                            self._preroll.clear()
+                            self._raw_preroll.clear()
+                        elif self.vad_preroll_frames > 0:
                             self._preroll.append(frames)
+                            self._raw_preroll.append(raw_frames)
                 elif self.vad_preroll_frames > 0:
                     self._preroll.append(frames)
+                    self._raw_preroll.append(raw_frames)
 
     def on_message(self, text: str):
         loop = get_app().loop if get_app() else get_xiaoai().async_loop

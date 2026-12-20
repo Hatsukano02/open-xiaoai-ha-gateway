@@ -315,6 +315,7 @@ class DoubaoBidiSession:
         barge_in_event: asyncio.Event,
         on_first_audio=None,
         on_chunk_sent=None,
+        on_filler_pushed=None,
         gain_provider=None,
     ) -> bool:
         """Consume text chunks from `sentence_queue` and pipe PCM live to Rust PcmStreamPlayer.
@@ -362,6 +363,7 @@ class DoubaoBidiSession:
                     pass
             # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
             # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!).
+            pushed_bytes = 0
             step = 4800  # 100ms @ 24kHz int16 mono for responsive ducking
             for off in range(0, len(pcm), step):
                 if barge_in_event.is_set():
@@ -369,13 +371,14 @@ class DoubaoBidiSession:
                 seg = pcm[off : off + step]
                 cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
                 self.audio_bytes += len(seg)
+                pushed_bytes += len(seg)
                 await player.push(_scale_pcm16(seg, cur_gain))
             logger.info(
                 f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
             )
-            if on_chunk_sent is not None and chunk.text:
+            if on_filler_pushed is not None and pushed_bytes > 0:
                 try:
-                    on_chunk_sent(chunk.text)
+                    on_filler_pushed(pushed_bytes)
                 except Exception:
                     pass
 

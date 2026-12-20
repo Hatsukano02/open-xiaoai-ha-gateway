@@ -389,6 +389,8 @@ class WakeupSessionManager:
         mode: str = "start_conversation",
         open_followup_mic: bool = True,
         followup_timeout: int = 8,
+        tts_instructions: list[str] | None = None,
+        on_playback_started=None,
     ) -> dict:
         """Start a unified full-duplex proactive speech session under the shared session lifecycle."""
         if self.is_ha_conversation_active():
@@ -426,6 +428,8 @@ class WakeupSessionManager:
                     mode=mode,
                     open_followup_mic=open_followup_mic,
                     followup_timeout=followup_timeout,
+                    tts_instructions=tts_instructions,
+                    on_playback_started=on_playback_started,
                 )
             )
             return await self._ha_task

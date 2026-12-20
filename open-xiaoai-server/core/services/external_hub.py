@@ -23,6 +23,8 @@ class ExternalHubClient:
     last_error_kind: Optional[str] = None
     last_should_end: bool = False
     last_track: str = ""
+    last_tts_mood: str = ""
+    last_atmosphere: dict[str, Any] = {}
 
     @classmethod
     def base_url(cls) -> str:
@@ -61,13 +63,9 @@ class ExternalHubClient:
         cls._session = None
 
     @classmethod
-    async def _exec_speaker_action(cls, action: str, value: Any = None) -> None:
-        try:
-            from core.services.llm.tools import execute_speaker_control
-
-            await execute_speaker_control({"action": action, "value": value})
-        except Exception as exc:
-            logger.warning(f"[ExternalHub] speaker_action {action} failed: {exc}")
+    def get_cached_atmosphere(cls) -> dict[str, Any]:
+        """Return latest room atmosphere pushed from Hub WorldState (0ms, zero stale tools cache)."""
+        return dict(cls.last_atmosphere) if isinstance(cls.last_atmosphere, dict) else {}
 
     @classmethod
     async def chat_stream(
@@ -76,11 +74,13 @@ class ExternalHubClient:
         session_key: str = "default",
         on_tool_start: Any = None,
         on_sentence: Any = None,
+        on_mood: Any = None,
     ) -> Optional[str]:
         """Stream a voice turn from the host hub over NDJSON."""
         cls.last_error_kind = None
         cls.last_should_end = False
         cls.last_track = ""
+        cls.last_tts_mood = ""
         url = cls.base_url()
         if not url:
             cls.last_error_kind = "request_failed"
@@ -117,6 +117,14 @@ class ExternalHubClient:
                             on_tool_start(ev.get("tools") or [])
                         except Exception:
                             pass
+                    elif etype == "tts_mood":
+                        cls.last_tts_mood = str(ev.get("mood") or "").strip()
+                        ins = [str(x).strip() for x in (ev.get("instructions") or []) if str(x).strip()]
+                        if ins and on_mood is not None:
+                            try:
+                                on_mood(cls.last_tts_mood, ins)
+                            except Exception:
+                                pass
                     elif etype == "clause":
                         cl = str(ev.get("text") or "").strip()
                         if cl and on_sentence is not None:
@@ -124,10 +132,6 @@ class ExternalHubClient:
                                 on_sentence(cl)
                             except Exception:
                                 pass
-                    elif etype == "speaker_action":
-                        act = str(ev.get("action") or "").strip()
-                        if act:
-                            asyncio.create_task(cls._exec_speaker_action(act, ev.get("value")))
                     elif etype == "done":
                         final_reply = str(ev.get("reply") or "").strip()
                         cls.last_should_end = not bool(ev.get("continue_conversation", True))
@@ -167,6 +171,9 @@ class ExternalHubClient:
             ) as resp:
                 if resp.status == 200:
                     data = await resp.json()
+                    atmo = data.get("atmosphere")
+                    if isinstance(atmo, dict):
+                        cls.last_atmosphere = dict(atmo)
                     return list(data.get("dialog_ctx") or [])
         except Exception:
             pass

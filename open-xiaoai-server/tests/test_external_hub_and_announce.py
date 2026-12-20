@@ -41,36 +41,117 @@ class TestAPIServerAuthAndAnnounce(AioHTTPTestCase):
         self._env_patch.stop()
         await super().tearDownAsync()
 
-    async def test_health_open_and_announce_requires_bearer(self):
+    async def test_health_open_announce_sync_refusal_and_speaker_control_contract(self):
+        from core.services.speaker import CommandResult, SpeakerManager
+
         resp_h = await self.client.get("/api/health")
         self.assertEqual(resp_h.status, 200)
 
         resp_noauth = await self.client.post("/api/announce", json={"text": "hello"})
         self.assertEqual(resp_noauth.status, 401)
 
-        with patch("core.services.api_server.is_in_quiet_hours", return_value=True):
+        hdrs = {"Authorization": "Bearer test-secret-token"}
+
+        # 1) Speaker disconnected -> explicit HTTP 503 (never fake 202)
+        with patch("core.services.api_server.get_speaker", return_value=None):
+            resp_disc = await self.client.post("/api/announce", json={"text": "提醒"}, headers=hdrs)
+            self.assertEqual(resp_disc.status, 503)
+            self.assertFalse((await resp_disc.json())["ok"])
+
+        # 2) Quiet hours -> explicit HTTP 409 refusal (no write-only black-hole queue)
+        fake_spk = SpeakerManager()
+        shell_log: list[str] = []
+        vol_box = [80]
+
+        async def _fake_run_shell(cmd: str, timeout: int = 10000):
+            shell_log.append(cmd)
+            if "player_get_play_status" in cmd or "volume_get" in cmd:
+                return CommandResult(json.dumps({"info": json.dumps({"volume": vol_box[0]})}), "", 0)
+            if cmd.startswith("mphelper volume_set "):
+                target = int(cmd.split()[-1])
+                if target == 99:
+                    return CommandResult('{"code": 1, "msg": "hardware err"}', "", 0)
+                vol_box[0] = target
+                return CommandResult('{"code": 0}', "", 0)
+            return CommandResult('{"code": 0}', "", 0)
+
+        fake_spk.run_shell = _fake_run_shell  # type: ignore[method-assign]
+
+        with patch("core.services.api_server.get_speaker", return_value=fake_spk), \
+             patch("core.services.api_server.is_in_quiet_hours", return_value=True):
             resp_quiet = await self.client.post(
                 "/api/announce",
                 json={"text": "深夜提醒", "priority": "normal", "job_id": "job-1"},
-                headers={"Authorization": "Bearer test-secret-token"},
+                headers=hdrs,
             )
-            self.assertEqual(resp_quiet.status, 202)
+            self.assertEqual(resp_quiet.status, 409)
             body = await resp_quiet.json()
-            self.assertTrue(body["queued"])
-            self.assertEqual(body["deferred_reason"], "quiet_hours")
+            self.assertFalse(body["ok"])
+            self.assertEqual(body["status"], "quiet_hours")
 
-            resp_q = await self.client.get(
-                "/api/announce/queue",
-                headers={"Authorization": "Bearer test-secret-token"},
+        # 3) Playback accepted -> synchronous handshake returns HTTP 200 ok=True
+        async def _fake_start_proactive(text, **kw):
+            cb = kw.get("on_playback_started")
+            if cb:
+                cb()
+            return {"ok": True}
+
+        with patch("core.services.api_server.get_speaker", return_value=fake_spk), \
+             patch("core.services.api_server.is_in_quiet_hours", return_value=False), \
+             patch("core.wakeup_session.EventManager.is_ha_conversation_active", return_value=False), \
+             patch("core.wakeup_session.EventManager.start_proactive_conversation", side_effect=_fake_start_proactive):
+            resp_ok = await self.client.post(
+                "/api/announce",
+                json={"text": "客厅温度偏低", "priority": "normal", "job_id": "job-2"},
+                headers=hdrs,
             )
-            qbody = await resp_q.json()
-            self.assertEqual(len(qbody["queue"]), 1)
-            self.assertEqual(qbody["queue"][0]["job_id"], "job-1")
+            self.assertEqual(resp_ok.status, 200)
+            b_ok = await resp_ok.json()
+            self.assertTrue(b_ok["ok"])
+            self.assertEqual(b_ok["status"], "playing")
+
+        # 4) Synchronous closed-loop /api/speaker/state & /api/speaker/control contract
+        with patch("core.services.api_server.get_speaker", return_value=fake_spk):
+            r_state = await self.client.get("/api/speaker/state", headers=hdrs)
+            self.assertEqual(r_state.status, 200)
+            self.assertEqual((await r_state.json())["volume"], 80)
+
+            r_set = await self.client.post(
+                "/api/speaker/control", json={"action": "volume_set", "value": 50}, headers=hdrs
+            )
+            self.assertEqual(r_set.status, 200)
+            b_set = await r_set.json()
+            self.assertTrue(b_set["ok"])
+            self.assertEqual(b_set["before_volume"], 80)
+            self.assertEqual(b_set["after_volume"], 50)
+
+            r_down = await self.client.post(
+                "/api/speaker/control", json={"action": "volume_down", "value": 20}, headers=hdrs
+            )
+            self.assertEqual(r_down.status, 200)
+            b_down = await r_down.json()
+            self.assertEqual(b_down["before_volume"], 50)
+            self.assertEqual(b_down["after_volume"], 30)
+
+            # Missing value on volume_set -> HTTP 400 (never silently defaults!)
+            r_bad = await self.client.post(
+                "/api/speaker/control", json={"action": "volume_set", "value": None}, headers=hdrs
+            )
+            self.assertEqual(r_bad.status, 400)
+            self.assertFalse((await r_bad.json())["ok"])
+
+            # Non-zero JSON code from mphelper -> HTTP 502 ok=False
+            r_fail = await self.client.post(
+                "/api/speaker/control", json={"action": "volume_set", "value": 99}, headers=hdrs
+            )
+            self.assertEqual(r_fail.status, 502)
+            self.assertFalse((await r_fail.json())["ok"])
 
 
 class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
     async def test_chat_stream_parses_ndjson_events(self):
         ndjson_lines = [
+            json.dumps({"type": "tts_mood", "mood": "gentle", "instructions": ["[soft]", "[gentle]"]}).encode() + b"\n",
             json.dumps({"type": "filler", "tools": ["calendar_control"]}).encode() + b"\n",
             json.dumps({"type": "clause", "text": "明天下午两点半有日程。"}).encode() + b"\n",
             json.dumps({"type": "done", "reply": "明天下午两点半有日程。", "continue_conversation": False, "track": "cloud_magpie"}).encode() + b"\n",
@@ -101,7 +182,7 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         fake_session = MagicMock()
         fake_session.post = MagicMock(return_value=_Ctx())
 
-        fillers, clauses = [], []
+        fillers, clauses, moods = [], [], []
         with patch.dict(os.environ, {"HUB_BASE_URL": "http://127.0.0.1:9100", "HUB_API_TOKEN": "tok"}), \
              patch.object(ExternalHubClient, "_get_session", new=AsyncMock(return_value=fake_session)):
             reply = await ExternalHubClient.chat_stream(
@@ -109,8 +190,11 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
                 session_key="default",
                 on_tool_start=lambda t: fillers.append(t),
                 on_sentence=lambda c: clauses.append(c),
+                on_mood=lambda m, ins: moods.append((m, ins)),
             )
         self.assertEqual(reply, "明天下午两点半有日程。")
+        self.assertEqual(moods, [("gentle", ["[soft]", "[gentle]"])])
+        self.assertEqual(ExternalHubClient.last_tts_mood, "gentle")
         self.assertEqual(fillers, [["calendar_control"]])
         self.assertEqual(clauses, ["明天下午两点半有日程。"])
         self.assertTrue(ExternalHubClient.last_should_end)
@@ -422,6 +506,155 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertTrue(old_ws.closed)
         self.assertEqual(reconnected, [True])
+
+    async def test_dynamic_tts_mood_swaps_prewarmed_ws_and_respects_quiet_night(self):
+        import asyncio
+        from core.ha_conversation import HAAssistConversationController
+
+        class _FakeBidi:
+            def __init__(self, instructions):
+                self.instructions = list(instructions or [])
+                self.warmed = False
+                self.aborted = False
+            def start_warmup(self):
+                self.warmed = True
+            async def abort(self):
+                self.aborted = True
+
+        created: list[_FakeBidi] = []
+
+        class _FakeBackend:
+            @staticmethod
+            def build_bidi_tts_session(prosody=None):
+                b = _FakeBidi((prosody or {}).get("instructions"))
+                created.append(b)
+                return b
+
+        ctrl = object.__new__(HAAssistConversationController)
+        ctrl.backend = _FakeBackend()  # type: ignore[assignment]
+
+        # 1) Normal turn: Hub tts_mood swaps pre-warmed WS before 1st clause arrives
+        old_bs = _FakeBidi(["[warm]", "[relaxed]"])
+        box = {"prosody": None, "bidi_session": old_bs}
+        streamed = [False]
+        cb = ctrl._make_mood_updater(box, streamed, supports_streaming=True)
+        cb("gentle", ["[soft]", "[gentle]"])
+        await asyncio.sleep(0)
+        self.assertTrue(old_bs.aborted)
+        self.assertIs(box["bidi_session"], created[-1])
+        self.assertTrue(created[-1].warmed)
+        self.assertEqual(box["prosody"]["instructions"], ["[soft]", "[gentle]"])
+
+        # 2) Quiet-night / soft_whisper acoustic entrainment must NEVER be overridden by cheerful
+        qn_bs = _FakeBidi(["[whispering]", "[gentle]"])
+        qn_box = {"prosody": {"mode": "quiet_night", "instructions": ["[whispering]", "[gentle]"]}, "bidi_session": qn_bs}
+        cb_qn = ctrl._make_mood_updater(qn_box, [False], supports_streaming=True)
+        cb_qn("cheerful", ["[cheerful]", "[warm]"])
+        await asyncio.sleep(0)
+        self.assertFalse(qn_bs.aborted)
+        self.assertEqual(qn_box["prosody"]["instructions"], ["[whispering]", "[gentle]"])
+
+        # 3) After 1st clause is already streamed, late mood event is ignored cleanly
+        late_bs = _FakeBidi(["[warm]", "[relaxed]"])
+        late_box = {"prosody": None, "bidi_session": late_bs}
+        cb_late = ctrl._make_mood_updater(late_box, [True], supports_streaming=True)
+        cb_late("cheerful", ["[cheerful]", "[warm]"])
+        await asyncio.sleep(0)
+        self.assertFalse(late_bs.aborted)
+
+    def test_reply_progress_slices_exact_heard_text_for_cjk_and_bilingual_barge_in(self):
+        from core.services.audio.reply_progress import ReplyProgress
+
+        # 1) Per-sentence exact boundaries (HTTP fallback / cached filler)
+        rp = ReplyProgress(sample_rate=24000)
+        rp.add_sentence("今天广州晴天，")
+        rp.add_audio_bytes(24000 * 2 * 2)  # 2.0s
+        rp.end_sentence()
+        rp.add_sentence("下午最高十八度，晚上降温记得加件外套。")
+        rp.add_audio_bytes(24000 * 2 * 4)  # 4.0s (total 6.0s)
+        rp.end_sentence()
+        self.assertEqual(rp.spoken_text(0.0), "")
+        self.assertEqual(rp.spoken_text(2.0), "今天广州晴天，")
+        mid = rp.spoken_text(4.0)
+        self.assertTrue(mid.startswith("今天广州晴天，下午最高"))
+        self.assertNotIn("外套", mid)
+        self.assertEqual(rp.spoken_text(10.0), "今天广州晴天，下午最高十八度，晚上降温记得加件外套。")
+
+        # 2) Continuous bidirectional WS (no sentence_ends; 6s PCM across 3 clauses, interrupted at 1.5s)
+        rp_ws = ReplyProgress(sample_rate=24000)
+        rp_ws.add_sentence("客厅现在十六度。")
+        rp_ws.add_sentence("湿度百分之五十五。")
+        rp_ws.add_sentence("三盏植物灯都亮着呢。")
+        rp_ws.add_audio_bytes(24000 * 2 * 6)  # 6.0s total pushed to buffer
+        heard = rp_ws.spoken_text(1.5)
+        self.assertTrue(heard.startswith("客厅现在"))
+        self.assertNotIn("植物灯", heard)
+
+        # 3) Bilingual ASCII word protection (never cut 'HomeAssistant' into 'HomeAss')
+        rp_en = ReplyProgress(sample_rate=24000)
+        rp_en.add_sentence("正在连接 HomeAssistant 接口")
+        rp_en.add_audio_bytes(24000 * 2 * 4)
+        rp_en.end_sentence()
+        cut = rp_en.spoken_text(2.0)
+        self.assertNotIn("HomeAss", cut)
+
+        # 4) Cached filler isolation: filler PCM offsets timeline without polluting spoken_text
+        rp_fill = ReplyProgress(sample_rate=24000)
+        rp_fill.add_filler_bytes(24000 * 2 * 1)  # 1.0s cached filler ("稍等一下")
+        rp_fill.add_sentence("明早最低四度，")
+        rp_fill.add_sentence("后天回暖到八度。")
+        rp_fill.add_audio_bytes(24000 * 2 * 4)  # 4.0s real reply PCM
+        self.assertEqual(rp_fill.spoken_text(0.8), "")  # interrupted during filler -> 0 reply text heard
+        mid_after_filler = rp_fill.spoken_text(3.0)  # 2.0s into actual 4.0s reply
+        self.assertIn("明早最低四度", mid_after_filler)
+        self.assertNotIn("八度", mid_after_filler)
+
+    async def test_unified_atmosphere_passthrough_l0_delegation_and_kws_symmetry(self):
+        from pathlib import Path
+        from core.ha_conversation import _get_live_room_atmosphere
+        from core.services.l0_router import match_l0_command
+        from core.services.audio.kws.keywords import expand_homophone_keywords
+
+        # 1) ExternalHubClient has NO legacy speaker_action side-channel
+        self.assertFalse(hasattr(ExternalHubClient, "_exec_speaker_action"))
+
+        # 2) /v1/voice/context caches Hub WorldState atmosphere directly (zero dead tools.py cache)
+        fake_resp = MagicMock()
+        fake_resp.status = 200
+        fake_resp.json = AsyncMock(return_value={
+            "ok": True,
+            "dialog_ctx": [{"user": "晚安", "assistant": "晚安呀"}],
+            "atmosphere": {"hour": 2, "is_late_night": True, "is_quiet_night": True, "bedroom_lights_off": True},
+        })
+
+        class _Ctx:
+            async def __aenter__(self): return fake_resp
+            async def __aexit__(self, *a): return False
+
+        fake_sess = MagicMock()
+        fake_sess.get = MagicMock(return_value=_Ctx())
+        with patch.dict(os.environ, {"HUB_BASE_URL": "http://127.0.0.1:9100"}), \
+             patch.object(ExternalHubClient, "_get_session", new=AsyncMock(return_value=fake_sess)):
+            ctx = await ExternalHubClient.get_recent_dialog_context("voice_main", limit=4)
+            self.assertEqual(len(ctx), 1)
+            atmo = _get_live_room_atmosphere()
+            self.assertTrue(atmo["is_quiet_night"])
+            self.assertTrue(atmo["bedroom_lights_off"])
+
+        # 3) When Hub is active (include_volume=False), L0 only intercepts audio floor interrupts, NOT volume
+        self.assertIsNone(match_l0_command("音量调到50", include_volume=False))
+        self.assertIsNone(match_l0_command("声音小一点", include_volume=False))
+        self.assertEqual(match_l0_command("停一下", include_volume=False).kind, "pause")
+        self.assertEqual(match_l0_command("静音", include_volume=False).kind, "mute")
+        self.assertEqual(match_l0_command("音量调到50", include_volume=True).kind, "volume_set")
+
+        # 4) Symmetric KWS expansion for 哎辰辰 / 诶辰辰 covers 爱晨晨 & 哎晨晨
+        tokens_p = Path(__file__).resolve().parents[1] / "core/models/tokens.txt"
+        if tokens_p.is_file():
+            expanded = [v for v, _tag, _s in expand_homophone_keywords(["哎辰辰", "诶辰辰"], str(tokens_p))]
+            self.assertIn("爱晨晨", expanded)
+            self.assertIn("哎晨晨", expanded)
+            self.assertIn("爱陈陈", expanded)
 
 
 if __name__ == "__main__":
