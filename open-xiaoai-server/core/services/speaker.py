@@ -256,17 +256,180 @@ class SpeakerManager:
         )
         return res.exit_code == 0
 
+    async def get_volume(self) -> int | None:
+        """Read current hardware master volume (0-100) from OH2P via ubus/mphelper."""
+        import re
+
+        res = await self.run_shell(
+            "ubus -t 2 call mediaplayer player_get_play_status 2>/dev/null || mphelper volume_get 2>/dev/null"
+        )
+        out = (res.stdout or "").strip() if res else ""
+        if not out:
+            return getattr(self, "_last_volume", None)
+
+        # ubus returns {"info": "{\"volume\": 80, ...}"} or raw JSON {"volume": 80}
+        vol: int | None = None
+        parsed = json_decode(out)
+        if isinstance(parsed, dict):
+            info = parsed.get("info")
+            if isinstance(info, str):
+                inner = json_decode(info)
+                if isinstance(inner, dict) and inner.get("volume") is not None:
+                    try:
+                        vol = int(inner["volume"])
+                    except (TypeError, ValueError):
+                        vol = None
+            elif parsed.get("volume") is not None:
+                try:
+                    vol = int(parsed["volume"])
+                except (TypeError, ValueError):
+                    vol = None
+        if vol is None:
+            m = re.search(r'"volume"\s*:\s*(\d{1,3})', out)
+            if m:
+                vol = int(m.group(1))
+            elif out.isdigit():
+                vol = int(out)
+
+        if vol is not None:
+            clamped = max(0, min(100, vol))
+            self._last_volume = clamped
+            return clamped
+        return getattr(self, "_last_volume", None)
+
+    @staticmethod
+    def _mphelper_ok(res: CommandResult | None) -> bool:
+        if res is None or res.exit_code != 0:
+            return False
+        out = (res.stdout or "").strip()
+        if not out:
+            return True
+        parsed = json_decode(out)
+        if isinstance(parsed, dict) and "code" in parsed:
+            try:
+                return int(parsed["code"]) == 0
+            except (TypeError, ValueError):
+                return False
+        return '"code": 0' in out or '"code":0' in out or '"code"' not in out
+
     async def set_volume(self, percent: int) -> bool:
-        """Set speaker master volume (0-100)."""
+        """Set speaker master volume (0-100) with exit_code + JSON code verification."""
         clamped = max(0, min(100, int(percent)))
         res = await self.run_shell(f"mphelper volume_set {clamped}")
-        return res.exit_code == 0
+        ok = self._mphelper_ok(res)
+        if ok:
+            self._last_volume = clamped
+        else:
+            logger.warning(
+                f"[Speaker] set_volume({clamped}) failed: exit={getattr(res, 'exit_code', -1)} out={(getattr(res, 'stdout', '') or '')[:120]}"
+            )
+        return ok
 
     async def adjust_volume(self, delta: int) -> bool:
-        """Increase or decrease speaker volume by a step."""
+        """Increase or decrease speaker volume by an exact delta (fallback to hardware steps)."""
+        cur = await self.get_volume()
+        if cur is not None:
+            floor = 5 if (delta < 0 and cur > 5) else 0
+            target = max(floor, min(100, cur + int(delta)))
+            return await self.set_volume(target)
         cmd = "mphelper volume_up" if delta >= 0 else "mphelper volume_down"
-        res = await self.run_shell(cmd)
-        return res.exit_code == 0
+        steps = max(1, min(3, round(abs(int(delta)) / 10)))
+        ok = True
+        for _ in range(steps):
+            res = await self.run_shell(cmd)
+            if not self._mphelper_ok(res):
+                ok = False
+                break
+        return ok
+
+    async def get_state(self) -> dict:
+        """Return canonical hardware state snapshot for Unified WorldState."""
+        vol = await self.get_volume()
+        playing = await self.get_playing(sync=False)
+        return {
+            "ok": True,
+            "connected": True,
+            "volume": vol,
+            "muted": bool(vol == 0) if vol is not None else None,
+            "playing": playing,
+        }
+
+    async def execute_control(self, action: str, value: int | None = None) -> dict:
+        """Single synchronous closed-loop hardware control entrypoint for OH2P speaker."""
+        act = str(action or "").strip().lower()
+        try:
+            val = int(value) if value is not None else None
+        except (TypeError, ValueError):
+            return {"ok": False, "action": act, "error": f"invalid numeric value: {value!r}"}
+
+        if act == "get_state":
+            state = await self.get_state()
+            return {**state, "action": "get_state"}
+
+        before_vol = await self.get_volume()
+        try:
+            if act == "volume_set":
+                if val is None:
+                    return {
+                        "ok": False,
+                        "action": act,
+                        "before_volume": before_vol,
+                        "error": "volume_set requires an explicit integer value (0-100)",
+                    }
+                target = max(0, min(100, val))
+                ok = await self.set_volume(target)
+                after_vol = await self.get_volume() if ok else before_vol
+                logger.info(f"[Speaker] control(volume_set, {target}) -> ok={ok} ({before_vol} -> {after_vol})")
+                return {
+                    "ok": ok,
+                    "action": act,
+                    "before_volume": before_vol,
+                    "after_volume": after_vol if after_vol is not None else (target if ok else before_vol),
+                    "volume": after_vol if after_vol is not None else (target if ok else before_vol),
+                    **({} if ok else {"error": f"mphelper volume_set {target} failed"}),
+                }
+            if act in ("volume_up", "volume_down"):
+                step = max(5, min(30, abs(val) if val is not None else 10))
+                delta = step if act == "volume_up" else -step
+                ok = await self.adjust_volume(delta)
+                after_vol = await self.get_volume() if ok else before_vol
+                logger.info(f"[Speaker] control({act}, {delta:+d}) -> ok={ok} ({before_vol} -> {after_vol})")
+                return {
+                    "ok": ok,
+                    "action": act,
+                    "delta": delta,
+                    "before_volume": before_vol,
+                    "after_volume": after_vol,
+                    "volume": after_vol,
+                    **({} if ok else {"error": f"mphelper {act} failed"}),
+                }
+            if act == "mute":
+                ok = await self.set_volume(0)
+                after_vol = await self.get_volume() if ok else before_vol
+                logger.info(f"[Speaker] control(mute) -> ok={ok} ({before_vol} -> {after_vol})")
+                return {
+                    "ok": ok,
+                    "action": act,
+                    "before_volume": before_vol,
+                    "after_volume": after_vol if after_vol is not None else (0 if ok else before_vol),
+                    "volume": after_vol if after_vol is not None else (0 if ok else before_vol),
+                    **({} if ok else {"error": "mphelper mute failed"}),
+                }
+            if act == "pause":
+                await self.stop_device_audio()
+                return {"ok": True, "action": act, "volume": before_vol}
+            if act == "resume":
+                ok = await self.set_playing(True)
+                return {
+                    "ok": ok,
+                    "action": act,
+                    "volume": before_vol,
+                    **({} if ok else {"error": "mphelper play failed"}),
+                }
+            return {"ok": False, "action": act, "error": f"unsupported speaker action: {act}"}
+        except Exception as exc:
+            logger.warning(f"[Speaker] execute_control({act}) raised: {exc}")
+            return {"ok": False, "action": act, "before_volume": before_vol, "error": str(exc)}
 
     async def get_capabilities(self) -> dict:
         """Query structured capabilities from Fork #1 client."""

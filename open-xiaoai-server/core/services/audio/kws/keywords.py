@@ -158,16 +158,20 @@ def expand_homophone_keywords(
                     if _add(variant, kw, v_boost):
                         added += 1
 
-        # Spoken interjection '诶' (rank #3726 in WenetSpeech) is acoustically decoded as '唉'/'哎'/'爱';
-        # add high-frequency spoken equivalents paired with top homophone of the rest.
-        if kw.startswith("诶") and len(kw) >= 3:
+        # Spoken interjections '诶' (#3726) and '哎' (#1597) are acoustically decoded across
+        # high-frequency tokens ('唉'/'哎'/'爱'); expand symmetrically with top homophones of
+        # the tail (e.g. 辰辰 -> 辰辰 / 陈陈 / 晨晨) so 哎辰辰 / 诶辰辰 / 爱晨晨 all match cleanly.
+        if kw and kw[0] in ("诶", "哎") and len(kw) >= 3:
             tail = kw[1:]
             tail_variants = [tail]
             for rare_ch, replacements in rare_chars.items():
                 if rare_ch in tail and replacements:
-                    tail_variants.append(tail.replace(rare_ch, replacements[0]))
+                    for rep in replacements[:2]:
+                        tv = tail.replace(rare_ch, rep)
+                        if tv not in tail_variants:
+                            tail_variants.append(tv)
             for lead in ("唉", "哎", "爱"):
-                for tv in tail_variants[:2]:
+                for tv in tail_variants[:3]:
                     _add(lead + tv, kw, 1.5)
 
     return results
@@ -215,6 +219,93 @@ def main():
                 f.write(" ".join(txt) + boost_part + f" @{tag}" + "\n")
     logger.debug(f"Keyword file generated: {args['output']}", module="KWS")
     return 0
+
+
+_WAKE_CLEAN_RE = re.compile(r"[^\u4e00-\u9fffa-zA-Z0-9]+")
+_ASCII_TOKEN_RE = re.compile(r"[a-zA-Z]+|[\u4e00-\u9fff]")
+_INTERJECTION_EQ = frozenset({"ai", "ei", "hey", "hi", "a", "e", "hei", "hai", "wei"})
+_FILLER_LEAD_SYLLABLES = frozenset({"a", "en", "o", "e", "ng"})
+# Second-syllable reverberation near-confusions for repeated 'chen' (e.g. 喂陈春 / 喂陈深)
+_REDUPLICATED_CHEN_TAIL = frozenset({"chen", "shen", "chun", "zhen", "cheng"})
+
+
+def _normalize_syllable(syl: str) -> str:
+    s = (syl or "").strip().lower()
+    if s in _INTERJECTION_EQ:
+        return "ai"
+    # Merge common southern Mandarin / reverberation en<->eng confusion (chen/cheng)
+    if s.endswith("eng") and len(s) >= 4:
+        return s[:-1]
+    return s
+
+
+def _syllable_seq_matches(seq: list[str], kw_syls: list[str]) -> bool:
+    klen = len(kw_syls)
+    if len(seq) < klen:
+        return False
+    if seq[:klen] == kw_syls:
+        return True
+    # Allow reverberation drift ONLY on the final repeated 'chen' syllable when all
+    # preceding syllables (including the first 'chen') match exactly (e.g. 喂陈春 / 喂陈深 -> 哎辰辰).
+    if klen >= 3 and kw_syls[-1] == "chen" and kw_syls[-2] == "chen":
+        if seq[: klen - 1] == kw_syls[: klen - 1] and seq[klen - 1] in _REDUPLICATED_CHEN_TAIL:
+            return True
+    return False
+
+
+def _text_to_norm_syllables(text: str) -> list[str]:
+    cleaned = _WAKE_CLEAN_RE.sub("", (text or "").strip()).lower()
+    if not cleaned:
+        return []
+    try:
+        from pypinyin import Style, pinyin
+    except Exception:
+        return []
+    out: list[str] = []
+    for tok in _ASCII_TOKEN_RE.findall(cleaned):
+        if tok.isascii():
+            out.append(_normalize_syllable(tok))
+        else:
+            pys = pinyin(tok, style=Style.NORMAL, heteronym=False)
+            if pys and pys[0] and pys[0][0]:
+                out.append(_normalize_syllable(pys[0][0]))
+    return out
+
+
+def match_wakeword_text(
+    text: str,
+    keywords: list[str],
+    max_chars: int = 14,
+) -> str | None:
+    """Stage-2 local ASR wakeword verifier using tone-less pinyin prefix matching.
+
+    Strictly checks prefix position and short utterance length so TV/ambient dialogue
+    never false-triggers while recovering faint/reverberant far-field wake words that
+    streaming 3.3M KWS missed (e.g. 'hey 陈晨' / '喂陈春' / '喂陈深' -> '哎辰辰').
+    """
+    cleaned = _WAKE_CLEAN_RE.sub("", (text or "").strip())
+    if not cleaned or len(cleaned) > max_chars:
+        return None
+    syls = _text_to_norm_syllables(cleaned)
+    if len(syls) < 3:
+        return None
+
+    # Allow at most 1 short leading filler syllable (e.g. '嗯 哎辰辰')
+    candidate_slices = [syls]
+    if len(syls) >= 4 and syls[0] in _FILLER_LEAD_SYLLABLES:
+        candidate_slices.append(syls[1:])
+
+    for kw in keywords:
+        kw_clean = (kw or "").strip()
+        if not kw_clean:
+            continue
+        kw_syls = _text_to_norm_syllables(kw_clean)
+        if len(kw_syls) < 3:
+            continue
+        for seq in candidate_slices:
+            if _syllable_seq_matches(seq, kw_syls):
+                return kw_clean
+    return None
 
 
 if __name__ == "__main__":

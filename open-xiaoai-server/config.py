@@ -130,11 +130,12 @@ APP_CONFIG = {
         "vad_threshold": 0.25,
     },
     "kws": {
-        "keywords_score": float(os.environ.get("KWS_KEYWORDS_SCORE", "0.8") or "0.8"),
+        "keywords_score": float(os.environ.get("KWS_KEYWORDS_SCORE", "1.0") or "1.0"),
         "keywords_threshold": float(os.environ.get("KWS_KEYWORDS_THRESHOLD", "0.08") or "0.08"),
         "vad_threshold": float(os.environ.get("KWS_VAD_THRESHOLD", "0.03") or "0.03"),
         "min_silence_duration": 480,
-        "preroll_ms": 192,
+        "preroll_ms": int(os.environ.get("KWS_PREROLL_MS", "320") or "320"),
+        "asr_verify_enabled": os.environ.get("KWS_ASR_VERIFY_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on"),
     },
     "vad": {
         "threshold": 0.15,
@@ -146,8 +147,8 @@ APP_CONFIG = {
         "min_silence_duration": 520,
     },
     "audio_input": {
-        # KWS 专用远场微增益（仅作用于唤醒检测，不影响对话 ASR）
-        "gain": float(os.environ.get("KWS_INPUT_GAIN", "2.0") or "2.0"),
+        # 单一 AGC 原则：上游 aec.py 已将音频归一化至 target_peak=18000 (16x max)，KWS 默认 1.0 透传防二次削波
+        "gain": float(os.environ.get("KWS_INPUT_GAIN", "1.0") or "1.0"),
         # 对话 VAD/ASR 专用远场微增益（适配卧室轻声说话，AEC3 残余本底极低）
         "conversation_gain": float(os.environ.get("CONVERSATION_INPUT_GAIN", "1.5") or "1.5"),
         # OH2P 硬件参考音 SpeexDSP AEC 配置（也可由环境变量 AUDIO_INPUT_AEC_MODE 覆盖）
@@ -207,7 +208,12 @@ APP_CONFIG = {
     "ha": {
         "base_url": os.environ.get("HA_BASE_URL", "http://homeassistant.local:8123"),
         "token": os.environ.get("HA_TOKEN", "YOUR_LONG_LIVED_ACCESS_TOKEN"),
-        "agent_id": os.environ.get("HA_AGENT_ID", "conversation.extended_openai_conversation"),
+        "agent_id": os.environ.get(
+            "HA_AGENT_ID",
+            "voice_main"
+            if os.environ.get("L2_MODE", "").strip().lower() == "external_hub"
+            else "conversation.home_assistant",
+        ),
         "prefer_local_intents": os.environ.get("HA_PREFER_LOCAL_INTENTS", "1").strip().lower()
         in ("1", "true", "yes", "on"),
         "local_agent_id": "conversation.home_assistant",

@@ -207,17 +207,22 @@ class AudioPipelineTest(unittest.TestCase):
             (12000 + 1920) * 2,
         )
 
-        # Prosodic entrainment: quiet night vs brisk daytime
+        # Physical acoustic guardrails ONLY: quiet_night & soft_whisper active;
+        # loud/fast speech (often frustration/complaints) NEVER overrides semantic mood to cheerful!
         soft_pcm = (np.ones(16000 * 2, dtype=np.int16) * 300).tobytes()
         p_night = _compute_utterance_prosody(soft_pcm, "帮我把灯关了吧", {"is_quiet_night": True})
         self.assertEqual(p_night["mode"], "quiet_night")
         self.assertLess(p_night["speed"], 1.0)
         self.assertLess(p_night["volume"], 0.85)
 
-        loud_pcm = (np.ones(16000, dtype=np.int16) * 2000).tobytes()
-        p_day = _compute_utterance_prosody(loud_pcm, "哇你快看我刚买的新东西", {"is_quiet_night": False})
-        self.assertEqual(p_day["mode"], "brisk_lively")
-        self.assertGreater(p_day["speed"], 1.0)
+        p_whisper = _compute_utterance_prosody(soft_pcm, "小声问一下", {"is_quiet_night": False})
+        self.assertEqual(p_whisper["mode"], "soft_whisper")
+
+        loud_complaint_pcm = (np.ones(16000, dtype=np.int16) * 8000).tobytes()
+        p_loud = _compute_utterance_prosody(
+            loud_complaint_pcm, "啊没有调到50我听着声音还是很大", {"is_quiet_night": False}
+        )
+        self.assertIsNone(p_loud)
 
         # Backchannel vs genuine barge-in
         for bc in ("嗯", "嗯嗯", "哦哦", "哈哈", "真的吗", "ok"):
@@ -238,6 +243,34 @@ class AudioPipelineTest(unittest.TestCase):
             should_run, reason = keywords.should_generate_keywords()
             self.assertFalse(should_run)
             self.assertIn("HA_ENABLE", reason)
+
+        # Single-AGC anti-clipping invariant: upstream aec.py owns AGC (target_peak=18000),
+        # KWS defaults to 1.0 passthrough so loud speech is never double-amplified into clipping.
+        from core.services.audio.aec import AudioInputAECProcessor
+        from core.services.audio.kws import KWS
+
+        aec_def = AudioInputAECProcessor(mode="mono")
+        self.assertEqual(aec_def.target_peak, 18000.0)
+        KWS.input_gain = 1.0
+        loud_voice = (np.ones(512, dtype=np.int16) * 12000).tobytes()
+        self.assertEqual(KWS._apply_input_gain(loud_voice), loud_voice)
+        # Even if explicit KWS gain > 1.0 is configured, peak limiter prevents clipping > 28000
+        KWS.input_gain = 3.0
+        out_limited = np.frombuffer(KWS._apply_input_gain(loud_voice), dtype=np.int16)
+        self.assertLessEqual(int(np.max(np.abs(out_limited))), 28001)
+        KWS.input_gain = 1.0
+
+        # Stage-2 local Paraformer pinyin prefix matcher: recovers far-field homophones, rejects TV/noise
+        kws = ["你好辰辰", "哎辰辰", "诶辰辰", "在吗辰辰", "来辰辰"]
+        self.assertEqual(keywords.match_wakeword_text("hey 陈晨", kws), "哎辰辰")
+        self.assertEqual(keywords.match_wakeword_text("喂陈春", kws), "哎辰辰")
+        self.assertEqual(keywords.match_wakeword_text("喂陈深", kws), "哎辰辰")
+        self.assertEqual(keywords.match_wakeword_text("爱陈晨", kws), "哎辰辰")
+        self.assertEqual(keywords.match_wakeword_text("哎城城", kws), "哎辰辰")
+        self.assertEqual(keywords.match_wakeword_text("你好晨晨", kws), "你好辰辰")
+        self.assertIsNone(keywords.match_wakeword_text("哎呀明天早上八点还要开会呢", kws))
+        self.assertIsNone(keywords.match_wakeword_text("刚才陈先生打电话说爱吃橙子", kws))
+        self.assertIsNone(keywords.match_wakeword_text("我觉得这个问题其实挺正常的啊", kws))
 
     def test_doubao_asr_sauc_codec_and_rms_normalization(self):
         import gzip

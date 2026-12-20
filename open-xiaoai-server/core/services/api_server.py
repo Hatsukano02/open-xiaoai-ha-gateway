@@ -49,7 +49,6 @@ class APIServer:
         self.host = host
         self.port = port
         self.config = ConfigManager.instance()
-        self._announce_queue: deque[dict[str, Any]] = deque(maxlen=32)
         self._announce_lock = asyncio.Lock()
         self.app = web.Application(middlewares=[self._auth_middleware])
         self.runner = None
@@ -84,9 +83,11 @@ class APIServer:
         self.app.router.add_post("/api/wakeup", self.handle_wakeup)
         self.app.router.add_post("/api/interrupt", self.handle_stop)
         self.app.router.add_get("/api/health", self.handle_health)
-        # Arbitrated proactive announcement queue (Doubao 3.0 + quiet-hours + AirPlay ducking)
+        # Synchronous closed-loop hardware speaker state & control endpoints
+        self.app.router.add_get("/api/speaker/state", self.handle_speaker_state)
+        self.app.router.add_post("/api/speaker/control", self.handle_speaker_control)
+        # Synchronous closed-loop proactive announcement endpoint (stateless audio floor)
         self.app.router.add_post("/api/announce", self.handle_announce)
-        self.app.router.add_get("/api/announce/queue", self.handle_announce_queue)
         # TTS endpoints
         self.app.router.add_post("/api/tts/doubao", self.handle_tts_doubao)
         self.app.router.add_get("/api/tts/doubao_voices", self.handle_tts_voices)
@@ -432,83 +433,156 @@ class APIServer:
             "data": {
                 "status": "healthy",
                 "speaker_ready": get_speaker() is not None,
-                "announce_queue_len": len(self._announce_queue),
             }
         })
 
-    async def handle_announce_queue(self, request: web.Request) -> web.Response:
-        """GET /api/announce/queue — inspect deferred announcements."""
-        return web.json_response({"success": True, "queue": list(self._announce_queue)})
+    async def handle_speaker_state(self, request: web.Request) -> web.Response:
+        """GET /api/speaker/state — synchronous live OH2P hardware state snapshot."""
+        speaker = get_speaker()
+        if not speaker:
+            return web.json_response(
+                {"ok": False, "connected": False, "error": "speaker_not_connected"},
+                status=503,
+            )
+        state = await speaker.get_state()
+        return web.json_response(state)
+
+    async def handle_speaker_control(self, request: web.Request) -> web.Response:
+        """POST /api/speaker/control — synchronous closed-loop OH2P hardware control."""
+        try:
+            data = await request.json()
+        except json.JSONDecodeError:
+            return web.json_response({"ok": False, "error": "Invalid JSON"}, status=400)
+
+        action = str(data.get("action") or "").strip().lower()
+        if not action:
+            return web.json_response({"ok": False, "error": "Missing required field: action"}, status=400)
+
+        speaker = get_speaker()
+        if not speaker:
+            return web.json_response(
+                {"ok": False, "action": action, "error": "speaker_not_connected"},
+                status=503,
+            )
+
+        res = await speaker.execute_control(action, data.get("value"))
+        status_code = 200 if res.get("ok") else (400 if "unsupported" in str(res.get("error", "")) or "requires" in str(res.get("error", "")) or "invalid" in str(res.get("error", "")) else 502)
+        return web.json_response(res, status=status_code)
 
     async def handle_announce(self, request: web.Request) -> web.Response:
-        """POST /api/announce — arbitrated proactive Doubao 3.0 announcement.
+        """POST /api/announce — synchronous closed-loop proactive Doubao 3.0 announcement.
 
-        Respects quiet hours, active conversation state, and AirPlay 2 ducking.
+        Stateless audio floor: NEVER swallows deferred alerts into a dead local queue.
+        Returns explicit non-2xx refusal (`409` busy/quiet_hours, `503` disconnected, `502`
+        playback error) so Hub's single unified arbiter can deterministically failover to
+        Telegram or store into Hub's pending_tips.
         """
         try:
             data = await request.json()
         except json.JSONDecodeError:
-            return web.json_response({"success": False, "error": "Invalid JSON"}, status=400)
+            return web.json_response({"ok": False, "success": False, "error": "Invalid JSON"}, status=400)
 
         text = str(data.get("text") or "").strip()
         if not text:
-            return web.json_response({"success": False, "error": "Missing required field: text"}, status=400)
+            return web.json_response({"ok": False, "success": False, "error": "Missing required field: text"}, status=400)
+
+        if get_speaker() is None:
+            return web.json_response(
+                {"ok": False, "success": False, "status": "disconnected", "error": "speaker_not_connected"},
+                status=503,
+            )
 
         priority = str(data.get("priority") or "normal").strip().lower()
         bypass_quiet = bool(data.get("bypass_quiet", False))
         source = str(data.get("source") or "external").strip()
         job_id = str(data.get("job_id") or "").strip()
-        item = {
-            "text": text,
-            "priority": priority,
-            "source": source,
-            "job_id": job_id,
-            "queued_at": time.time(),
-        }
 
-        # Policy 1: Quiet hours guard (Hub may pass bypass_quiet=True after clearing its own waking/active guard)
+        # Policy 1: Quiet hours guard (explicit refusal so Hub arbitrates failover)
         if priority != "urgent" and not bypass_quiet and is_in_quiet_hours():
-            self._announce_queue.append(item)
-            logger.info(f"[Announce] Deferred during quiet hours (job={job_id}): {text[:50]}")
+            logger.info(f"[Announce] Rejected during quiet hours (job={job_id}): {text[:50]}")
             return web.json_response(
-                {"success": True, "queued": True, "deferred_reason": "quiet_hours", "queue_len": len(self._announce_queue)},
-                status=202,
+                {"ok": False, "success": False, "status": "quiet_hours", "deferred_reason": "quiet_hours"},
+                status=409,
             )
 
-        # Policy 2: Active conversation guard — defer rather than barge into live dialogue
+        # Policy 2: Active conversation guard — refuse immediately so Hub defers or fails over
         from core.wakeup_session import EventManager
 
         xiaoai = get_xiaoai()
         conv_active = bool(
             (getattr(xiaoai, "is_conversation_active", lambda: False)() if xiaoai else False)
             or EventManager.is_ha_conversation_active()
+            or self._announce_lock.locked()
         )
         if conv_active and priority != "urgent":
-            self._announce_queue.append(item)
-            logger.info(f"[Announce] Deferred while conversation active (job={job_id}): {text[:50]}")
+            logger.info(f"[Announce] Rejected while conversation active (job={job_id}): {text[:50]}")
             return web.json_response(
-                {"success": True, "queued": True, "deferred_reason": "conversation_active", "queue_len": len(self._announce_queue)},
-                status=202,
+                {"ok": False, "success": False, "status": "conversation_active", "deferred_reason": "conversation_active"},
+                status=409,
             )
 
         open_followup = bool(data.get("open_followup_mic", True))
         raw_mode = str(data.get("mode") or "").strip().lower()
         mode = raw_mode if raw_mode in ("announce", "start_conversation") else ("start_conversation" if open_followup else "announce")
         followup_timeout = max(3, int(data.get("followup_timeout", 8) or 8))
+        raw_ins = data.get("tts_instructions")
+        tts_instructions = (
+            [str(x).strip() for x in raw_ins if str(x).strip()]
+            if isinstance(raw_ins, list)
+            else None
+        )
+
+        # Synchronous playback-start handshake: wait until first PCM chunk plays (or immediate failure)
+        # while allowing the optional follow-up mic window to continue asynchronously after HTTP returns.
+        loop = asyncio.get_running_loop()
+        started_fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+
+        def _resolve_start(payload: dict[str, Any]) -> None:
+            if not started_fut.done():
+                started_fut.set_result(payload)
 
         async def _deliver() -> None:
             async with self._announce_lock:
-                await EventManager.start_proactive_conversation(
-                    text,
-                    mode=mode,
-                    open_followup_mic=open_followup,
-                    followup_timeout=followup_timeout,
-                )
+                try:
+                    res = await EventManager.start_proactive_conversation(
+                        text,
+                        mode=mode,
+                        open_followup_mic=open_followup,
+                        followup_timeout=followup_timeout,
+                        tts_instructions=tts_instructions,
+                        on_playback_started=lambda: _resolve_start({"ok": True, "status": "playing"}),
+                    )
+                    if not started_fut.done():
+                        if isinstance(res, dict) and res.get("ok"):
+                            _resolve_start({"ok": True, "status": "played"})
+                        else:
+                            reason = str((res or {}).get("reason") or "playback_failed")
+                            _resolve_start({"ok": False, "status": reason, "error": reason})
+                except Exception as exc:
+                    _resolve_start({"ok": False, "status": "error", "error": str(exc)})
 
         self._create_background_task(_deliver(), name=f"announce:{job_id or source}")
+        try:
+            handshake = await asyncio.wait_for(started_fut, timeout=8.0)
+        except asyncio.TimeoutError:
+            handshake = {"ok": False, "status": "timeout", "error": "tts_start_timeout"}
+
+        if handshake.get("ok"):
+            return web.json_response(
+                {
+                    "ok": True,
+                    "success": True,
+                    "status": handshake.get("status", "playing"),
+                    "mode": mode,
+                    "followup_timeout": followup_timeout,
+                },
+                status=200,
+            )
+        reason = str(handshake.get("status") or handshake.get("error") or "playback_failed")
+        http_code = 409 if reason in ("conversation_active", "quiet_hours") else 502
         return web.json_response(
-            {"success": True, "queued": False, "delivering": True, "mode": mode, "followup_timeout": followup_timeout},
-            status=202,
+            {"ok": False, "success": False, "status": reason, "error": str(handshake.get("error") or reason)},
+            status=http_code,
         )
 
     async def handle_tts_doubao(self, request: web.Request) -> web.Response:

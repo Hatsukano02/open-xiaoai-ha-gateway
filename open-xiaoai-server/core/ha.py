@@ -439,6 +439,10 @@ class HAManager:
         except Exception as exc:
             logger.debug(f"[HA] 读取 AGENT_ROUTES 失败: {exc}")
 
+        if cls._l2_mode == "external_hub":
+            logger.info("[HA] l2_mode=external_hub: skipping legacy HA conversation agent_id validation")
+            return
+
         agents = await cls._fetch_conversation_agents()
         if not agents:
             return
@@ -703,7 +707,7 @@ class HAManager:
 
     @classmethod
     async def _process_via_external_hub(
-        cls, text: str, on_sentence: Any = None
+        cls, text: str, on_sentence: Any = None, on_mood: Any = None
     ) -> tuple[Optional[str], bool]:
         """Delegate turn to host-native 3-track hybrid hub (MLX edge + cloud + Hermes)."""
         import random
@@ -737,13 +741,14 @@ class HAManager:
             session_key=cls._session_key or "default",
             on_tool_start=_on_tool_start if filler_enabled else None,
             on_sentence=on_sentence,
+            on_mood=on_mood,
         )
         cls.last_error_kind = ExternalHubClient.last_error_kind
         return reply, (not ExternalHubClient.last_should_end)
 
     @classmethod
     async def process(
-        cls, text: str, on_sentence: Any = None
+        cls, text: str, on_sentence: Any = None, on_mood: Any = None
     ) -> tuple[Optional[str], bool]:
         """Route text through external_hub (host 3-track hybrid) OR L1/L2 OCG/HA.
 
@@ -760,7 +765,9 @@ class HAManager:
 
         # Step 0: Host-native 3-track hybrid hub (Apple M6 MLX edge + cloud + Hermes)
         if cls._l2_mode == "external_hub" and ExternalHubClient.is_configured():
-            reply, cont = await cls._process_via_external_hub(text, on_sentence=on_sentence)
+            reply, cont = await cls._process_via_external_hub(
+                text, on_sentence=on_sentence, on_mood=on_mood
+            )
             if reply is not None or cls.last_error_kind != "request_failed":
                 return reply, cont
             if cls._fallback_to_ocg and OCGClient.is_configured():
@@ -906,13 +913,13 @@ class HAManager:
 
     @classmethod
     async def send_with_status(
-        cls, text: str, on_sentence: Any = None
+        cls, text: str, on_sentence: Any = None, on_mood: Any = None
     ) -> tuple[Optional[str], bool]:
         """Send text to HA / OCG and return ``(reply_text, continue_conversation)``."""
         full_text = text
         if cls._rule_prompt and cls._l2_mode == "ha_agent":
             full_text = text + "\n" + cls._rule_prompt
-        return await cls.process(full_text, on_sentence=on_sentence)
+        return await cls.process(full_text, on_sentence=on_sentence, on_mood=on_mood)
 
     @classmethod
     async def send_and_play_reply(

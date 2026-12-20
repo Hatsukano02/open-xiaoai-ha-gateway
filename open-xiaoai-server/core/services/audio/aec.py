@@ -250,7 +250,7 @@ class AudioInputAECProcessor:
         frame_size: int = FRAME,
         filter_length: int = DEFAULT_FILTER_LENGTH,
         max_gain: float = 16.0,
-        target_peak: float = 30000.0,
+        target_peak: float = 18000.0,
         mic_shift: int = 12,
         ref_shift: int = 16,
         engine: str | None = None,
