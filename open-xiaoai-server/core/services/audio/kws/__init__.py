@@ -132,6 +132,10 @@ class _KWS:
                 time.sleep(0.01)
                 continue
 
+            # Measure raw physical RMS before KWS gain for wakeup observability
+            raw_arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32)
+            raw_rms = float(np.sqrt(np.mean(raw_arr * raw_arr))) if raw_arr.size else 0.0
+
             # Apply the KWS-only input gain before VAD/KWS processing.
             frames = self._apply_input_gain(frames)
 
@@ -160,7 +164,7 @@ class _KWS:
                 if not result:
                     result = SherpaOnnx.kws(frames)
                 if result:
-                    logger.wakeup(result, module="KWS")
+                    logger.wakeup(result, speech_prob=speech_prob, rms=raw_rms, module="KWS")
                     self.paused = True
                     self.on_message(result)
                     # 唤醒后重置状态
@@ -178,7 +182,7 @@ class _KWS:
                         # 继续将音频送入 KWS，允许短暂的静音
                         result = SherpaOnnx.kws(frames)
                         if result:
-                            logger.wakeup(result, module="KWS")
+                            logger.wakeup(result, speech_prob=speech_prob, rms=raw_rms, module="KWS")
                             self.paused = True
                             self.on_message(result)
                             self.vad_active = False

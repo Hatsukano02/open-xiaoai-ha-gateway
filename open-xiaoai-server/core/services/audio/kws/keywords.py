@@ -91,7 +91,14 @@ def expand_homophone_keywords(
         lst.sort(key=lambda item: item[0])
 
     results: list[tuple[str, str, float]] = []
-    seen_pairs: set[tuple[str, str]] = set()
+    seen_variants: set[str] = set()
+
+    def _add(variant: str, tag: str, score: float) -> bool:
+        if variant in seen_variants:
+            return False
+        seen_variants.add(variant)
+        results.append((variant, tag, score))
+        return True
 
     for kw in keywords:
         kw = kw.strip()
@@ -121,23 +128,47 @@ def expand_homophone_keywords(
                     rare_chars[ch] = cands
 
         boost = 1.5 if rare_chars else 1.0
-        if (kw, kw) not in seen_pairs:
-            seen_pairs.add((kw, kw))
-            results.append((kw, kw, boost))
+        _add(kw, kw, boost)
 
         if rare_chars:
             added = 0
-            # Replace each rare character uniformly across the wake word (handles 辰辰 -> 陈陈 / 晨晨)
+            # 1) Jointly replace ALL rare chars with their top high-frequency homophones
+            #    (fixes multi-rare wake words like 哎辰辰 -> 唉陈陈 / 诶辰辰 -> 唉陈陈).
+            if len(rare_chars) >= 2:
+                top_combos = [
+                    {rch: reps[0] for rch, reps in rare_chars.items()},
+                ]
+                items_rc = list(rare_chars.items())
+                if len(items_rc[1][1]) >= 2:
+                    top_combos.append({items_rc[0][0]: items_rc[0][1][0], items_rc[1][0]: items_rc[1][1][1]})
+                for mapping in top_combos:
+                    variant = kw
+                    for rch, rep in mapping.items():
+                        variant = variant.replace(rch, rep)
+                    if _add(variant, kw, 1.5):
+                        added += 1
+
+            # 2) Single-char replacements (handles 辰辰 -> 陈陈 / 晨晨 / 沉沉)
             for rare_ch, replacements in rare_chars.items():
                 for rep in replacements:
                     if added >= max_variants_per_keyword:
                         break
                     variant = kw.replace(rare_ch, rep)
-                    if (variant, kw) not in seen_pairs:
-                        seen_pairs.add((variant, kw))
-                        v_boost = 1.2 if added >= 3 else 1.5
-                        results.append((variant, kw, v_boost))
+                    v_boost = 1.2 if added >= 3 else 1.5
+                    if _add(variant, kw, v_boost):
                         added += 1
+
+        # Spoken interjection '诶' (rank #3726 in WenetSpeech) is acoustically decoded as '唉'/'哎'/'爱';
+        # add high-frequency spoken equivalents paired with top homophone of the rest.
+        if kw.startswith("诶") and len(kw) >= 3:
+            tail = kw[1:]
+            tail_variants = [tail]
+            for rare_ch, replacements in rare_chars.items():
+                if rare_ch in tail and replacements:
+                    tail_variants.append(tail.replace(rare_ch, replacements[0]))
+            for lead in ("唉", "哎", "爱"):
+                for tv in tail_variants[:2]:
+                    _add(lead + tv, kw, 1.5)
 
     return results
 

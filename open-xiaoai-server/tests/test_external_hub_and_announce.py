@@ -239,7 +239,7 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertIn(p_s, HAManager.THINKING_FILLER_POOLS["search"])
         p_m, _ = HAManager._pick_cached_filler(["recall_memory"], cache, "spk")
         self.assertIn(p_m, HAManager.THINKING_FILLER_POOLS["memory"])
-        p_h, _ = HAManager._pick_cached_filler(["home_control"], cache, "spk")
+        p_h, _ = HAManager._pick_cached_filler(["homeassistant__GetLiveContext"], cache, "spk")
         self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home"])
 
         # Verify zero consecutive duplicates across 12 picks in same category
@@ -248,6 +248,180 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
             phrase, _ = HAManager._pick_cached_filler(["web_search"], cache, "spk")
             self.assertNotEqual(phrase, prev)
             prev = phrase
+
+    async def test_proactive_start_conversation_and_barge_in_modes(self):
+        from core.ha_conversation import HAAssistConversationController
+
+        # 1) mode="start_conversation" (uninterrupted) -> opens follow-up mic with 8s timeout
+        ctrl1 = HAAssistConversationController()
+        played1: list[str] = []
+        loop_calls1: list[tuple[bool, int | None]] = []
+
+        async def _play1(q, **_kw):
+            while True:
+                item = await q.get()
+                if item is None:
+                    break
+                played1.append(item)
+            return False
+
+        async def _loop1(*, skip_initial_cue=False):
+            loop_calls1.append((skip_initial_cue, ctrl1._next_turn_timeout))
+
+        ctrl1._barge_in_enabled = lambda: True  # type: ignore[method-assign]
+        ctrl1._play_tts_stream = _play1  # type: ignore[method-assign]
+        ctrl1._conversation_loop = _loop1  # type: ignore[method-assign]
+        res1 = await ctrl1.start_proactive("提醒你该给绿植浇水啦", mode="start_conversation", followup_timeout=8)
+        self.assertTrue(res1["ok"])
+        self.assertTrue(res1["entered_followup"])
+        self.assertEqual(played1, ["提醒你该给绿植浇水啦"])
+        self.assertEqual(loop_calls1, [(True, 8)])
+        self.assertFalse(ctrl1.is_active())
+
+        # 2) mode="announce" (uninterrupted) -> plays and exits without opening follow-up mic
+        ctrl2 = HAAssistConversationController()
+        loop_calls2: list[bool] = []
+        ctrl2._barge_in_enabled = lambda: True  # type: ignore[method-assign]
+        ctrl2._play_tts_stream = _play1  # type: ignore[method-assign]
+
+        async def _loop2(*, skip_initial_cue=False):
+            loop_calls2.append(skip_initial_cue)
+
+        ctrl2._conversation_loop = _loop2  # type: ignore[method-assign]
+        res2 = await ctrl2.start_proactive("单向通知消息", mode="announce")
+        self.assertTrue(res2["ok"])
+        self.assertFalse(res2["entered_followup"])
+        self.assertEqual(loop_calls2, [])
+
+        # 3) mode="announce" interrupted mid-playback -> seamlessly enters conversation loop
+        ctrl3 = HAAssistConversationController()
+        loop_calls3: list[bool] = []
+
+        async def _play_interrupted(q, **_kw):
+            return True
+
+        async def _loop3(*, skip_initial_cue=False):
+            loop_calls3.append(skip_initial_cue)
+
+        ctrl3._barge_in_enabled = lambda: True  # type: ignore[method-assign]
+        ctrl3._play_tts_stream = _play_interrupted  # type: ignore[method-assign]
+        ctrl3._conversation_loop = _loop3  # type: ignore[method-assign]
+        res3 = await ctrl3.start_proactive("提醒你开会啦", mode="announce")
+        self.assertTrue(res3["ok"])
+        self.assertTrue(res3["interrupted"])
+        self.assertTrue(res3["entered_followup"])
+        self.assertEqual(loop_calls3, [True])
+
+    def test_tts_v3_instructions_and_prosody_use_bracket_tags(self) -> None:
+        from unittest import mock
+        import numpy as np
+        from core.ha import HAManager
+        from core.ha_conversation import _compute_utterance_prosody
+
+        with mock.patch.dict(os.environ, {"DOUBAO_TTS_INSTRUCTIONS": "[warm],[relaxed]"}, clear=False):
+            _, _, _, _, ins = HAManager._resolve_tts_runtime_params(tts_speaker="multi_female_tuanzi_v3_uranus_bigtts")
+        self.assertEqual(ins, ["[warm]", "[relaxed]"])
+
+        quiet_pcm = (np.ones(16000, dtype=np.int16) * 200).tobytes()
+        night = _compute_utterance_prosody(quiet_pcm, "晚安", {"is_quiet_night": True})
+        self.assertIsNotNone(night)
+        assert night is not None
+        self.assertTrue(all(t.startswith("[") and t.endswith("]") for t in night["instructions"]))
+
+    async def test_bidi_ws_error_fallback_replays_without_deadlock_and_refreshes_stale_ws(self) -> None:
+        import asyncio
+        import time as _time
+        import aiohttp
+        from unittest import mock
+        from core.ha_conversation import HAAssistConversationController
+        from core.services.tts.doubao_bidi import CachedPcmChunk, DoubaoBidiSession
+
+        class _ErrWS:
+            closed = False
+            def __init__(self) -> None:
+                self.sent: list[dict] = []
+                self._err_sent = False
+            async def send_json(self, obj: dict) -> None:
+                self.sent.append(obj)
+            async def receive(self):
+                if not self._err_sent:
+                    self._err_sent = True
+                    return mock.Mock(
+                        type=aiohttp.WSMsgType.TEXT,
+                        data=json.dumps({"event": "error", "error": {"code": "internal_error"}}),
+                    )
+                return mock.Mock(type=aiohttp.WSMsgType.CLOSED)
+            async def close(self) -> None:
+                self.closed = True
+
+        # 1) Regression for 2026-12-20 11:21:07: cached filler + WS internal_error after EOF
+        #    must replay the unplayed reply via HTTP TTS and NEVER deadlock on sentence_queue.get()!
+        sess = DoubaoBidiSession(api_key="k", speaker="multi_female_tuanzi_v3_uranus_bigtts")
+        sess._ws = _ErrWS()
+        sess._ready_ok = True
+        sess._ready_at = _time.monotonic()
+        sess._ready_event.set()
+        sess._connect_task = asyncio.create_task(asyncio.sleep(0))
+
+        q: asyncio.Queue = asyncio.Queue()
+        q.put_nowait(CachedPcmChunk(text="我看一下家里设备", pcm=b"\x01\x00" * 400))
+        q.put_nowait("调好啦，卧室空调风速开到最大了。")
+        q.put_nowait(None)
+
+        ctrl = HAAssistConversationController()
+        ctrl._barge_in_enabled = lambda: False  # type: ignore[method-assign]
+        http_replayed: list[str] = []
+
+        class _FakeBackend:
+            @staticmethod
+            def get_tts_speaker_for_session_key():
+                return "multi_female_tuanzi_v3_uranus_bigtts"
+            @staticmethod
+            async def play_response_with_tts(text, **_kw):
+                http_replayed.append(text)
+                return True
+
+        ctrl.backend = _FakeBackend()  # type: ignore[assignment]
+
+        class _FakePlayer:
+            def __init__(self, **_kw): pass
+            async def push(self, _pcm): pass
+            def close_input(self): pass
+            async def finish(self): pass
+
+        import open_xiaoai_server
+        with mock.patch.object(open_xiaoai_server, "PcmStreamPlayer", _FakePlayer):
+            interrupted = await asyncio.wait_for(
+                ctrl._play_tts_stream(q, bidi_session=sess),
+                timeout=2.0,
+            )
+
+        self.assertFalse(interrupted)
+        self.assertEqual(http_replayed, ["调好啦，卧室空调风速开到最大了。"])
+        self.assertTrue(sess.eof_seen)
+
+        # 2) Stale pre-warmed WS (> max_idle_before_first_text_s) refreshes cleanly before 1st text
+        sess2 = DoubaoBidiSession(api_key="k", speaker="multi_female_tuanzi_v3_uranus_bigtts")
+        old_ws = _ErrWS()
+        sess2._ws = old_ws
+        sess2._ready_ok = True
+        sess2._ready_at = _time.monotonic() - 10.0
+        sess2._ready_event.set()
+        sess2._connect_task = asyncio.create_task(asyncio.sleep(0))
+        reconnected = []
+
+        async def _fake_reconnect():
+            reconnected.append(True)
+            sess2._ws = _ErrWS()
+            sess2._ready_ok = True
+            sess2._ready_at = _time.monotonic()
+            sess2._ready_event.set()
+
+        sess2._connect_and_init = _fake_reconnect  # type: ignore[method-assign]
+        ok = await sess2.ensure_fresh_ready()
+        self.assertTrue(ok)
+        self.assertTrue(old_ws.closed)
+        self.assertEqual(reconnected, [True])
 
 
 if __name__ == "__main__":

@@ -967,13 +967,26 @@ class HAManager:
             or tts_config.get("instructions")
         )
         if isinstance(raw_instructions, str) and raw_instructions:
-            instructions: list[str] | None = [
-                part.strip()
-                for part in raw_instructions.replace("；", ";").replace("，", ",").split(";")
-                if part.strip()
-            ]
+            # Seed-TTS 3.0 voice_settings.instructions expects official bracketed tags
+            # (e.g. "[warm],[relaxed]" or "[warm];[relaxed]"); split cleanly on , / ;
+            normalized = (
+                raw_instructions.replace("；", ";")
+                .replace("，", ",")
+                .replace(";", ",")
+            )
+            instructions: list[str] | None = list(
+                dict.fromkeys(
+                    part.strip()
+                    for part in normalized.split(",")
+                    if part.strip()
+                )
+            )
         elif isinstance(raw_instructions, list):
-            instructions = [str(x).strip() for x in raw_instructions if str(x).strip()]
+            instructions = list(
+                dict.fromkeys(
+                    str(x).strip() for x in raw_instructions if str(x).strip()
+                )
+            )
         else:
             instructions = None
 

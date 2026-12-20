@@ -379,6 +379,77 @@ class WakeupSessionManager:
                     kws.stream.clear_input()
                 kws.resume()
 
+    def is_ha_conversation_active(self) -> bool:
+        return bool(self._ha_controller and self._ha_controller.is_active())
+
+    async def start_proactive_conversation(
+        self,
+        text: str,
+        *,
+        mode: str = "start_conversation",
+        open_followup_mic: bool = True,
+        followup_timeout: int = 8,
+    ) -> dict:
+        """Start a unified full-duplex proactive speech session under the shared session lifecycle."""
+        if self.is_ha_conversation_active():
+            return {"ok": False, "reason": "conversation_active"}
+
+        from core.ha_conversation import HAAssistConversationController
+        from core.ref import get_vad
+
+        kws = get_kws()
+        vad = get_vad()
+        speaker = get_speaker()
+        airplay_cfg = self.config.get_app_config("airplay", {}) or {}
+        duck_enabled = bool(airplay_cfg.get("duck_enabled", True))
+        duck_percent = int(airplay_cfg.get("duck_percent", 20))
+        restore_percent = int(airplay_cfg.get("restore_percent", 100))
+
+        if kws:
+            kws.pause()
+            if getattr(kws, "stream", None):
+                kws.stream.clear_input()
+        if vad and getattr(vad, "stream", None):
+            vad.stream.clear_input()
+
+        if duck_enabled and speaker:
+            try:
+                await speaker.airplay_duck(duck_percent)
+            except Exception as exc:
+                logger.debug(f"[Wakeup] proactive airplay_duck error: {exc}")
+
+        try:
+            self._ha_controller = HAAssistConversationController()
+            self._ha_task = asyncio.create_task(
+                self._ha_controller.start_proactive(
+                    text,
+                    mode=mode,
+                    open_followup_mic=open_followup_mic,
+                    followup_timeout=followup_timeout,
+                )
+            )
+            return await self._ha_task
+        except asyncio.CancelledError:
+            return {"ok": True, "cancelled": True}
+        except Exception as exc:
+            logger.error(
+                f"[Wakeup] Proactive conversation failed: {type(exc).__name__}: {exc}",
+                module="Wakeup",
+            )
+            return {"ok": False, "reason": str(exc)}
+        finally:
+            self._ha_controller = None
+            self._ha_task = None
+            if duck_enabled and speaker:
+                try:
+                    await speaker.airplay_restore(restore_percent)
+                except Exception as exc:
+                    logger.debug(f"[Wakeup] proactive airplay_restore error: {exc}")
+            if kws:
+                if getattr(kws, "stream", None):
+                    kws.stream.clear_input()
+                kws.resume()
+
     async def reset_all_sessions(self):
         """Reset all active sessions before starting a new one."""
         from core.xiaoai import XiaoAI
