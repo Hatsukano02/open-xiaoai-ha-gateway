@@ -106,6 +106,7 @@ def _load_send_sound() -> bytes | None:
 _NOTIFY_PCM = _load_notify_sound()
 _SEND_PCM = _load_send_sound()
 from core.utils.logger import logger
+from core.services.audio.duplex_clock import DuplexFrameClock
 from core.services.audio.floor_controller import FloorController, is_backchannel_utterance
 from core.services.audio.reply_progress import ReplyProgress
 
@@ -756,6 +757,22 @@ class HAAssistConversationController:
         response, continue_conv = await llm_task
         if response is None:
             await self._handle_empty_response()
+            if not barge_in:
+                await self._start_recording()
+            return "continue"
+
+        # First-class non-speaking TurnAction (SILENCE / LISTEN / BACKCHANNEL):
+        # zero TTS, zero error chime, keep floor open seamlessly.
+        turn_act = str(getattr(self.backend, "last_turn_action", "speak") or "speak").strip().lower()
+        if not str(response).strip() and turn_act in ("silence", "listen", "backchannel"):
+            ext_t = getattr(self.backend, "last_extend_timeout_s", None)
+            if turn_act == "listen" and ext_t:
+                self._next_turn_timeout = max(3, int(ext_t))
+            logger.info(
+                f"🤫 Duplex TurnAction={turn_act.upper()} (0 audio, keep listening"
+                f"{f', timeout={self._next_turn_timeout}s' if turn_act == 'listen' and ext_t else ''})",
+                module=self.LOG_MODULE,
+            )
             if not barge_in:
                 await self._start_recording()
             return "continue"
@@ -1494,11 +1511,12 @@ class HAAssistConversationController:
         barge_in_event = asyncio.Event()
         barge_in_state: dict[str, object] = {"triggered": False, "prefix": None}
         duck_gain_ref: list[float] = [1.0]
-        # Timestamp when first real PCM chunk hits speaker (grace_ms starts HERE, not before TTFA!)
+        # Unified single audio frame clock aligning input frames, overlap ring, and ReplyProgress
+        duplex_clock = DuplexFrameClock(frame_ms=32, input_sample_rate=16000, output_sample_rate=24000)
         playback_started_at: list[float] = [0.0]
 
         def _mark_playback_started() -> None:
-            if playback_started_at[0] == 0.0:
+            if duplex_clock.mark_playback_started():
                 playback_started_at[0] = time.monotonic()
                 if on_playback_started is not None:
                     try:
@@ -1568,11 +1586,15 @@ class HAAssistConversationController:
                         # Wait until speaker actually emits first PCM chunk + AEC3 transient grace window
                         t_start = playback_started_at[0]
                         if t_start == 0.0 or (time.monotonic() - t_start) < grace_s:
+                            duplex_clock.tick_input_frame(frame, is_voiced=False)
                             continue
 
                         arr = np.frombuffer(frame, dtype=np.int16)
                         rms = float(np.sqrt(np.mean(arr.astype(np.float32) ** 2)))
                         prob = isolated_vad(frame, 16000) or 0.0 if rms >= min_rms else 0.0
+                        duplex_clock.tick_input_frame(
+                            frame, is_voiced=(rms >= min_rms and prob >= vad_thr)
+                        )
                         decision = floor_ctrl.feed_frame(frame, prob, rms)
 
                         if decision.action == "duck":
@@ -1631,9 +1653,8 @@ class HAAssistConversationController:
                     progress.add_audio_bytes(
                         ws_bytes - int(progress.pushed_seconds * progress.bytes_per_second)
                     )
-            t0_play = playback_started_at[0]
-            if t0_play > 0.0:
-                played_s = max(0.0, time.monotonic() - t0_play)
+            if duplex_clock.playback_started:
+                played_s = duplex_clock.elapsed_since_playback_start()
                 trimmed = progress.spoken_text(played_s)
                 spoken_chunks[:] = [trimmed] if trimmed else []
             else:
@@ -1764,13 +1785,21 @@ class HAAssistConversationController:
                         self._pending_speech_prefix = barge_in_state["prefix"]  # type: ignore[assignment]
                     _finalize_interrupted_spoken()
                     return True
-                # Playback finished naturally
+                # Playback finished naturally: preserve any trailing overlap speech (~300-480ms tail)
                 barge_waiter.cancel()
                 try:
                     await barge_waiter
                 except asyncio.CancelledError:
                     pass
                 await tts_task
+                if not self._pending_speech_prefix:
+                    tail_pcm = duplex_clock.extract_tail_overlap_pcm()
+                    if tail_pcm:
+                        self._pending_speech_prefix = tail_pcm
+                        logger.info(
+                            f"🔗 捕获播报尾音重叠语音 ({len(tail_pcm) // 32}ms)，无损衔接至下一轮",
+                            module=self.LOG_MODULE,
+                        )
             else:
                 await tts_task
             return False

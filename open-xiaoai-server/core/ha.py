@@ -744,6 +744,8 @@ class HAManager:
             on_mood=on_mood,
         )
         cls.last_error_kind = ExternalHubClient.last_error_kind
+        cls.last_turn_action = ExternalHubClient.last_turn_action
+        cls.last_extend_timeout_s = ExternalHubClient.last_extend_timeout_s
         return reply, (not ExternalHubClient.last_should_end)
 
     @classmethod

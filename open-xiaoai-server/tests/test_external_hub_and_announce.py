@@ -656,6 +656,56 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
             self.assertIn("哎晨晨", expanded)
             self.assertIn("爱陈陈", expanded)
 
+    async def test_duplex_frame_clock_overlap_and_silent_turn_action_protocol(self):
+        from core.services.audio.duplex_clock import DuplexFrameClock
+
+        # 1) DuplexFrameClock: single frame_id timeline + lossless tail-overlap extraction
+        clock = DuplexFrameClock(frame_ms=32, overlap_ring_frames=20)
+        self.assertTrue(clock.mark_playback_started())
+        self.assertFalse(clock.mark_playback_started())  # idempotent rising edge
+        quiet_frame = b"\x00\x00" * 512
+        voiced_frame = b"\x10\x01" * 512
+        for _ in range(12):
+            clock.tick_input_frame(quiet_frame, is_voiced=False)
+        self.assertIsNone(clock.extract_tail_overlap_pcm())
+        # User starts speaking in the last 4 frames (~128ms) of playback tail
+        for _ in range(4):
+            clock.tick_input_frame(voiced_frame, is_voiced=True)
+        overlap = clock.extract_tail_overlap_pcm(window_ms=480, min_voiced_frames=2, pre_roll_frames=3)
+        self.assertIsNotNone(overlap)
+        assert overlap is not None
+        # 3 pre-roll quiet frames + 4 voiced frames = 7 frames = 7168 bytes
+        self.assertEqual(len(overlap), 7 * 1024)
+        self.assertGreaterEqual(clock.elapsed_since_playback_start(), 0.0)
+
+        # 2) ExternalHubClient.chat_stream: TurnAction SILENCE & LISTEN return "" with last_error_kind=None
+        async def _iter_lines(lines):
+            for ln in lines:
+                yield (ln + "\n").encode("utf-8")
+
+        for act, ext_t in (("silence", None), ("listen", 10)):
+            ev_lines = [
+                json.dumps({"type": "turn_action", "action": act, **({"extend_timeout_s": ext_t} if ext_t else {})}),
+                json.dumps({"type": "done", "track": f"duplex_{act}", "turn_action": act, "reply": "", "continue_conversation": True, **({"extend_timeout_s": ext_t} if ext_t else {})}),
+            ]
+            fake_resp = MagicMock()
+            fake_resp.status = 200
+            fake_resp.content = _iter_lines(ev_lines)
+
+            class _Ctx:
+                async def __aenter__(self): return fake_resp
+                async def __aexit__(self, *a): return False
+
+            fake_sess = MagicMock()
+            fake_sess.post = MagicMock(return_value=_Ctx())
+            with patch.dict(os.environ, {"HUB_BASE_URL": "http://127.0.0.1:9100"}), \
+                 patch.object(ExternalHubClient, "_get_session", new=AsyncMock(return_value=fake_sess)):
+                reply = await ExternalHubClient.chat_stream("测试", session_key="s_dup")
+                self.assertEqual(reply, "")
+                self.assertIsNone(ExternalHubClient.last_error_kind)
+                self.assertEqual(ExternalHubClient.last_turn_action, act)
+                self.assertEqual(ExternalHubClient.last_extend_timeout_s, ext_t)
+
 
 if __name__ == "__main__":
     unittest.main()

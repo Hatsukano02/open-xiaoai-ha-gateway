@@ -24,6 +24,8 @@ class ExternalHubClient:
     last_should_end: bool = False
     last_track: str = ""
     last_tts_mood: str = ""
+    last_turn_action: str = "speak"
+    last_extend_timeout_s: Optional[int] = None
     last_atmosphere: dict[str, Any] = {}
 
     @classmethod
@@ -81,6 +83,8 @@ class ExternalHubClient:
         cls.last_should_end = False
         cls.last_track = ""
         cls.last_tts_mood = ""
+        cls.last_turn_action = "speak"
+        cls.last_extend_timeout_s = None
         url = cls.base_url()
         if not url:
             cls.last_error_kind = "request_failed"
@@ -125,6 +129,16 @@ class ExternalHubClient:
                                 on_mood(cls.last_tts_mood, ins)
                             except Exception:
                                 pass
+                    elif etype == "turn_action":
+                        act = str(ev.get("action") or "speak").strip().lower()
+                        if act:
+                            cls.last_turn_action = act
+                        ext_t = ev.get("extend_timeout_s")
+                        if ext_t is not None:
+                            try:
+                                cls.last_extend_timeout_s = max(3, int(ext_t))
+                            except Exception:
+                                pass
                     elif etype == "clause":
                         cl = str(ev.get("text") or "").strip()
                         if cl and on_sentence is not None:
@@ -136,11 +150,19 @@ class ExternalHubClient:
                         final_reply = str(ev.get("reply") or "").strip()
                         cls.last_should_end = not bool(ev.get("continue_conversation", True))
                         cls.last_track = str(ev.get("track") or "")
+                        if ev.get("turn_action"):
+                            cls.last_turn_action = str(ev.get("turn_action")).strip().lower()
+                        if ev.get("extend_timeout_s") is not None:
+                            try:
+                                cls.last_extend_timeout_s = max(3, int(ev.get("extend_timeout_s")))
+                            except Exception:
+                                pass
                         logger.info(
-                            f"[ExternalHub] track={cls.last_track} edge={ev.get('edge_ms', 0)}ms "
-                            f"tool={ev.get('tool_ms', 0)}ms 1st={ev.get('first_speak_ms')}ms "
-                            f"total={ev.get('total_ms')}ms pt={ev.get('prompt_tokens', 0)} "
-                            f"cache={ev.get('cached_tokens', 0)} end={cls.last_should_end}: {final_reply[:80]}"
+                            f"[ExternalHub] track={cls.last_track} act={cls.last_turn_action} "
+                            f"edge={ev.get('edge_ms', 0)}ms tool={ev.get('tool_ms', 0)}ms "
+                            f"1st={ev.get('first_speak_ms')}ms total={ev.get('total_ms')}ms "
+                            f"pt={ev.get('prompt_tokens', 0)} cache={ev.get('cached_tokens', 0)} "
+                            f"end={cls.last_should_end}: {final_reply[:80]}"
                         )
                     elif etype == "error":
                         logger.error(f"[ExternalHub] Stream error: {ev.get('error')}")
@@ -152,6 +174,9 @@ class ExternalHubClient:
             return None
 
         if not final_reply:
+            # First-class non-speaking TurnActions (SILENCE / LISTEN / BACKCHANNEL) are valid 0-audio outputs!
+            if cls.last_turn_action in ("silence", "listen", "backchannel"):
+                return ""
             cls.last_error_kind = "no_speech"
             return None
         return final_reply
