@@ -130,16 +130,33 @@ def _get_live_room_atmosphere() -> dict:
     }
 
 
+def _measure_speech_rms(speech_bytes: bytes | None) -> float | None:
+    if not speech_bytes or len(speech_bytes) < 640:
+        return None
+    try:
+        arr = np.frombuffer(speech_bytes, dtype=np.int16).astype(np.float32)
+        if arr.size == 0:
+            return None
+        return float(np.sqrt(np.mean(arr * arr)))
+    except Exception:
+        return None
+
+
 def _compute_utterance_prosody(
     speech_bytes: bytes | None,
     text: str,
     atmosphere: dict | None = None,
+    *,
+    aec_gain: float = 1.0,
+    conv_gain: float = 1.0,
 ) -> dict | None:
-    """Physical acoustic comfort guardrails ONLY (`quiet_night` / `soft_whisper`).
+    """Physical acoustic entrainment envelope (`soft_voice` / `quiet_night`).
 
-    Semantic emotion (`warm` / `cheerful` / `gentle`) belongs 100% to Hub's local JEV
-    control plane; loud/fast speech is NEVER mapped to cheerfulness (users often speak
-    loudly/quickly when frustrated or urgent).
+    First-principles design:
+      - Separates physical acoustic envelope (`volume`, `speed`) from semantic emotion (`instructions`).
+      - Compensates for upstream AEC AGC + conversation gain when measuring true user vocal softness.
+      - Never stacks `[whispering]` with heavy volume attenuation; uses audible, natural `[soft], [gentle]`.
+      - Never maps loud/fast speech to cheerfulness (users often speak loudly when urgent or frustrated).
     """
     if os.environ.get("PROSODIC_ENTRAINMENT_ENABLED", "1").strip().lower() in (
         "0",
@@ -148,37 +165,207 @@ def _compute_utterance_prosody(
         "off",
     ):
         return None
-    if not speech_bytes or len(speech_bytes) < 640:
+    rms = _measure_speech_rms(speech_bytes)
+    if rms is None:
         return None
-    try:
-        arr = np.frombuffer(speech_bytes, dtype=np.int16).astype(np.float32)
-        if arr.size == 0:
-            return None
-        rms = float(np.sqrt(np.mean(arr * arr)))
-    except Exception:
-        return None
+
+    eff_aec_gain = max(1.0, float(aec_gain or 1.0))
+    eff_conv_gain = max(1.0, float(conv_gain or 1.0))
+    physical_rms = rms / (eff_aec_gain * eff_conv_gain)
 
     atmo = atmosphere or {}
     is_quiet_night = bool(atmo.get("is_quiet_night"))
     is_late_night = bool(atmo.get("is_late_night"))
 
-    if is_quiet_night or (is_late_night and rms < 700.0):
+    is_soft_voice = (
+        rms < 420.0
+        or (eff_aec_gain >= 10.0 and physical_rms < 180.0)
+        or (is_late_night and rms < 700.0)
+    )
+    if is_soft_voice:
+        return {
+            "mode": "soft_voice",
+            "speed": 0.95,
+            "volume": 0.85,
+            "instructions": ["[soft]", "[gentle]"],
+            "acoustic_soft": True,
+            "user_rms": round(rms, 1),
+            "physical_rms": round(physical_rms, 1),
+            "aec_gain": round(eff_aec_gain, 2),
+        }
+    if is_quiet_night:
         return {
             "mode": "quiet_night",
-            "speed": 0.92,
-            "volume": 0.72,
-            "instructions": ["[whispering]", "[gentle]"],
-            "user_rms": round(rms, 1),
-        }
-    if rms < 420.0:
-        return {
-            "mode": "soft_whisper",
-            "speed": 0.95,
-            "volume": 0.82,
+            "speed": 0.96,
+            "volume": 0.90,
             "instructions": ["[soft]", "[gentle]"],
+            "acoustic_soft": True,
             "user_rms": round(rms, 1),
+            "physical_rms": round(physical_rms, 1),
+            "aec_gain": round(eff_aec_gain, 2),
         }
     return None
+
+
+class SessionProsodyTracker:
+    """Continuous per-conversation prosody envelope & emotional continuity state machine.
+
+    Prevents jarring turn-to-turn acoustic discontinuities (e.g., snapping from soft night voice
+    to full-volume bright voice mid-conversation on a light toggle or closing '好的/拜拜'), while
+    preserving full semantic emotional expressiveness (e.g. playful 'cheerful' banter).
+    """
+
+    def __init__(
+        self,
+        *,
+        ema_alpha: float = 0.50,
+        max_vol_step: float = 0.06,
+        max_speed_step: float = 0.03,
+    ) -> None:
+        self.ema_alpha = ema_alpha
+        self.max_vol_step = max_vol_step
+        self.max_speed_step = max_speed_step
+        self.volume: float = 1.0
+        self.speed: float = 1.0
+        self.gentle_carry_turns: int = 0
+        self.has_prev_turn: bool = False
+
+    def reset(self) -> None:
+        self.volume = 1.0
+        self.speed = 1.0
+        self.gentle_carry_turns = 0
+        self.has_prev_turn = False
+
+    def _smooth_step(self, current: float, target: float, max_step: float) -> float:
+        delta = (target - current) * self.ema_alpha
+        if delta > max_step:
+            delta = max_step
+        elif delta < -max_step:
+            delta = -max_step
+        val = current + delta
+        if abs(target - val) < 0.01:
+            return target
+        return round(val, 2)
+
+    def begin_turn(
+        self,
+        speech_bytes: bytes | None,
+        text: str,
+        atmosphere: dict | None = None,
+        *,
+        aec_gain: float = 1.0,
+        conv_gain: float = 1.0,
+    ) -> dict | None:
+        raw = _compute_utterance_prosody(
+            speech_bytes,
+            text,
+            atmosphere,
+            aec_gain=aec_gain,
+            conv_gain=conv_gain,
+        )
+        acoustic_soft = bool(raw and raw.get("acoustic_soft"))
+        target_vol = float(raw["volume"]) if raw else 1.0
+        target_speed = float(raw["speed"]) if raw else 1.0
+
+        if self.has_prev_turn:
+            vol = self._smooth_step(self.volume, target_vol, self.max_vol_step)
+            spd = self._smooth_step(self.speed, target_speed, self.max_speed_step)
+        else:
+            vol = round(target_vol, 2)
+            spd = round(target_speed, 2)
+
+        carry_gentle = (not acoustic_soft) and self.gentle_carry_turns > 0
+        if not acoustic_soft and not carry_gentle and abs(vol - 1.0) < 0.015 and abs(spd - 1.0) < 0.01:
+            return None
+
+        mode = str(raw["mode"]) if raw else "continuity"
+        default_ins = ["[soft]", "[gentle]"] if (acoustic_soft or carry_gentle) else None
+        out: dict = {
+            "mode": mode,
+            "speed": spd,
+            "volume": vol,
+            "acoustic_soft": acoustic_soft,
+            "carry_gentle": carry_gentle,
+        }
+        if default_ins:
+            out["instructions"] = default_ins
+        if raw:
+            out["user_rms"] = raw.get("user_rms")
+            out["physical_rms"] = raw.get("physical_rms")
+            out["aec_gain"] = raw.get("aec_gain")
+        else:
+            rms = _measure_speech_rms(speech_bytes)
+            if rms is not None:
+                out["user_rms"] = round(rms, 1)
+        return out
+
+    def apply_semantic_mood(
+        self,
+        cur_prosody: dict | None,
+        mood: str,
+        instructions: list[str],
+    ) -> dict | None:
+        """Layer Hub JEV semantic mood onto the smoothed acoustic envelope without abrupt snaps."""
+        norm_mood = (mood or "warm").strip().lower()
+        cur = dict(cur_prosody or {})
+        acoustic_soft = bool(cur.get("acoustic_soft")) or cur.get("mode") in (
+            "quiet_night",
+            "soft_voice",
+            "soft_whisper",
+        )
+        carry_gentle = bool(cur.get("carry_gentle")) or (self.gentle_carry_turns > 0)
+
+        if norm_mood == "cheerful":
+            if acoustic_soft:
+                # Quiet room / soft voice: keep friendly warmth without jarring loudness jump
+                target_ins = ["[warm]", "[relaxed]"]
+                cur["semantic_mood"] = "warm"
+            else:
+                target_ins = list(instructions)
+                cur["semantic_mood"] = "cheerful"
+        elif norm_mood == "gentle":
+            target_ins = list(instructions)
+            cur["semantic_mood"] = "gentle"
+        else:
+            # Neutral baseline ('warm'): smoothly retain gentle color when in soft/carry state
+            if acoustic_soft or carry_gentle:
+                target_ins = list(cur.get("instructions") or ["[soft]", "[gentle]"])
+                cur["semantic_mood"] = "gentle_carry"
+            else:
+                target_ins = list(instructions)
+                cur["semantic_mood"] = "warm"
+
+        cur.setdefault("mode", f"jev_{norm_mood}")
+        cur["instructions"] = target_ins
+        return cur
+
+    def commit_turn(self, final_prosody: dict | None) -> None:
+        """Persist this turn's actual played envelope & emotional state for next-turn continuity."""
+        self.has_prev_turn = True
+        p = final_prosody or {}
+        self.volume = round(float(p.get("volume", 1.0)), 2)
+        self.speed = round(float(p.get("speed", 1.0)), 2)
+
+        acoustic_soft = bool(p.get("acoustic_soft")) or p.get("mode") in (
+            "quiet_night",
+            "soft_voice",
+            "soft_whisper",
+        )
+        sem_mood = str(p.get("semantic_mood") or "").strip().lower()
+        ins = list(p.get("instructions") or [])
+        played_gentle = any(t in ins for t in ("[soft]", "[gentle]"))
+
+        if acoustic_soft or sem_mood == "gentle":
+            self.gentle_carry_turns = 1
+        elif sem_mood == "cheerful":
+            self.gentle_carry_turns = 0
+        elif played_gentle and sem_mood == "gentle_carry":
+            # Gentle carry used for this closing/bridge turn; decay smoothly on the next turn
+            self.gentle_carry_turns = max(0, self.gentle_carry_turns - 1)
+        elif played_gentle and not sem_mood:
+            self.gentle_carry_turns = 1
+        else:
+            self.gentle_carry_turns = 0
 
 
 class HAAssistConversationController:
@@ -221,6 +408,10 @@ class HAAssistConversationController:
         self._next_turn_timeout: int | None = None
         # Monotonic timestamp of the user's last voiced audio frame for true perceived-silence alignment
         self._last_speech_end_monotonic: float = 0.0
+        # Continuous per-conversation prosody envelope & emotional continuity tracker
+        self._prosody_tracker = SessionProsodyTracker()
+        # Median AEC AGC gain samples captured during voiced frames of the current turn
+        self._turn_aec_gains: list[float] = []
 
     def enqueue_initial_text(self, text: str) -> None:
         """Queue a one-shot utterance captured immediately after KWS barge-in."""
@@ -290,6 +481,7 @@ class HAAssistConversationController:
             return
         self.active = True
         self._loop = asyncio.get_running_loop()
+        self._prosody_tracker.reset()
 
         logger.info(f"🎙️ 进入 {self.BACKEND_NAME} 连续对话模式", module=self.LOG_MODULE)
 
@@ -576,19 +768,27 @@ class HAAssistConversationController:
                     )
                 logger.user_speech(text, module=self.LOG_MODULE)
 
-        # Compute physical acoustic comfort guardrail from Hub WorldState atmosphere
-        turn_prosody = (
-            adopted_spec["prosody"]
-            if adopted_spec is not None
-            else _compute_utterance_prosody(
-                speech_bytes, text, _get_live_room_atmosphere()
+        # Compute smooth session-continuous acoustic envelope from user voice + Hub WorldState
+        if adopted_spec is not None:
+            turn_prosody = adopted_spec["prosody"]
+        else:
+            turn_aec_gain = 1.0
+            if self._turn_aec_gains:
+                gains_sorted = sorted(self._turn_aec_gains)
+                turn_aec_gain = float(gains_sorted[len(gains_sorted) // 2])
+            conv_gain = float(getattr(vad, "conversation_gain", 1.0) or 1.0)
+            turn_prosody = self._prosody_tracker.begin_turn(
+                speech_bytes,
+                text,
+                _get_live_room_atmosphere(),
+                aec_gain=turn_aec_gain,
+                conv_gain=conv_gain,
             )
-        )
         if turn_prosody:
             logger.info(
-                f"🎵 声学护栏: mode={turn_prosody['mode']}, "
-                f"rms={turn_prosody['user_rms']}, speed={turn_prosody['speed']}, "
-                f"vol={turn_prosody['volume']}",
+                f"🎵 声学趋同: mode={turn_prosody['mode']}, "
+                f"rms={turn_prosody.get('user_rms')}, phys={turn_prosody.get('physical_rms')}, "
+                f"speed={turn_prosody['speed']}, vol={turn_prosody['volume']}",
                 module=self.LOG_MODULE,
             )
 
@@ -741,6 +941,7 @@ class HAAssistConversationController:
                         )
                 except Exception:
                     pass
+            self._prosody_tracker.commit_turn(turn_prosody)
             if not interrupted and not continue_conv:
                 if not barge_in:
                     await self._start_recording()
@@ -795,6 +996,7 @@ class HAAssistConversationController:
             await self._stop_xiaoai_native_listening()
 
         interrupted = await self._play_tts(str(response), prosody=turn_prosody)
+        self._prosody_tracker.commit_turn(turn_prosody)
         if not interrupted and not continue_conv:
             if not barge_in:
                 await self._start_recording()
@@ -1055,6 +1257,7 @@ class HAAssistConversationController:
         self._vad_future = self._loop.create_future()
         speech_started_event = asyncio.Event()
         recording_frames: list[bytes] = []
+        self._turn_aec_gains = []
         is_recording = False
         # Silence events during the settle window are expected (room echo
         # fading) and must not be treated as the end of an utterance.
@@ -1172,6 +1375,14 @@ class HAAssistConversationController:
             nonlocal trailing_silence_frames, smart_turn_checked, extra_patience_used
             if is_recording:
                 self._last_speech_end_monotonic = time.monotonic()
+                try:
+                    from core.xiaoai import XiaoAI
+
+                    aec = getattr(XiaoAI, "aec", None)
+                    if aec is not None and getattr(aec, "_mode", "mono") != "mono":
+                        self._turn_aec_gains.append(float(getattr(aec, "gain", 1.0) or 1.0))
+                except Exception:
+                    pass
                 raw = bytes(frames)
                 recording_frames.append(raw)
                 _push_asr_chunk(raw)
@@ -1459,26 +1670,31 @@ class HAAssistConversationController:
     ):
         """Apply dynamic Hub System One TTS 3.0 emotion instructions before the 1st clause.
 
-        Acoustic safety rule: never override quiet_night / soft_whisper entrainment.
+        Delegates to SessionProsodyTracker so physical acoustic envelope (`volume`/`speed`) and
+        multi-turn gentle continuity are cleanly preserved while semantic emotion stays rich.
         Swaps the pre-warmed Doubao Bidi WS asynchronously while LLM TTFT runs (0ms TTFA cost).
         """
+        tracker = getattr(self, "_prosody_tracker", None) or SessionProsodyTracker()
+
         def _on_mood(mood: str, instructions: list[str]) -> None:
             if streamed_flag[0] or not instructions:
                 return
-            cur_prosody = state_box.get("prosody") or {}
-            if cur_prosody.get("mode") in ("quiet_night", "soft_whisper"):
+            old_prosody = state_box.get("prosody") or {}
+            old_ins = list(old_prosody.get("instructions") or [])
+            merged = tracker.apply_semantic_mood(old_prosody, mood, list(instructions))
+            if not merged:
                 return
-            merged = dict(cur_prosody)
-            merged.setdefault("mode", f"jev_{mood or 'warm'}")
-            merged["instructions"] = list(instructions)
             state_box["prosody"] = merged
+            new_ins = list(merged.get("instructions") or [])
             logger.info(
-                f"🎭 动态语义语气: mood={mood} instructions={instructions}",
+                f"🎭 动态语义语气: mood={mood} -> instructions={new_ins} (vol={merged.get('volume', 1.0):.2f}, speed={merged.get('speed', 1.0):.2f})",
                 module=self.LOG_MODULE,
             )
             if supports_streaming and hasattr(self.backend, "build_bidi_tts_session"):
                 old_bs = state_box.get("bidi_session")
-                if old_bs is not None and getattr(old_bs, "instructions", None) == list(instructions):
+                if old_bs is not None and getattr(old_bs, "instructions", None) == new_ins:
+                    return
+                if old_bs is not None and new_ins == old_ins:
                     return
                 new_bs = self.backend.build_bidi_tts_session(prosody=merged)
                 if new_bs is not None:

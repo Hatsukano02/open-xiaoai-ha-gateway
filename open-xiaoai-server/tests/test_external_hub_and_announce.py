@@ -581,14 +581,18 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(created[-1].warmed)
         self.assertEqual(box["prosody"]["instructions"], ["[soft]", "[gentle]"])
 
-        # 2) Quiet-night / soft_whisper acoustic entrainment must NEVER be overridden by cheerful
-        qn_bs = _FakeBidi(["[whispering]", "[gentle]"])
-        qn_box = {"prosody": {"mode": "quiet_night", "instructions": ["[whispering]", "[gentle]"]}, "bidi_session": qn_bs}
+        # 2) Quiet-night / soft_voice acoustic entrainment caps cheerful -> warm (never loud/jarring) and preserves audible gentle envelope
+        qn_bs = _FakeBidi(["[soft]", "[gentle]"])
+        qn_box = {
+            "prosody": {"mode": "quiet_night", "volume": 0.90, "speed": 0.96, "acoustic_soft": True, "instructions": ["[soft]", "[gentle]"]},
+            "bidi_session": qn_bs,
+        }
         cb_qn = ctrl._make_mood_updater(qn_box, [False], supports_streaming=True)
         cb_qn("cheerful", ["[cheerful]", "[warm]"])
         await asyncio.sleep(0)
-        self.assertFalse(qn_bs.aborted)
-        self.assertEqual(qn_box["prosody"]["instructions"], ["[whispering]", "[gentle]"])
+        self.assertEqual(qn_box["prosody"]["instructions"], ["[warm]", "[relaxed]"])
+        self.assertAlmostEqual(qn_box["prosody"]["volume"], 0.90, places=2)
+        self.assertNotIn("[whispering]", qn_box["prosody"]["instructions"])
 
         # 3) After 1st clause is already streamed, late mood event is ignored cleanly
         late_bs = _FakeBidi(["[warm]", "[relaxed]"])
@@ -597,6 +601,66 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         cb_late("cheerful", ["[cheerful]", "[warm]"])
         await asyncio.sleep(0)
         self.assertFalse(late_bs.aborted)
+
+    def test_wakeup_act_pools_and_session_prosody_continuity(self) -> None:
+        import numpy as np
+        from core.ha import HAManager
+        from core.ha_conversation import SessionProsodyTracker
+
+        # 1) Adjacency-pair wakeup ack matching ("在吗辰辰" -> presence pool, NEVER "怎么啦？"/"干嘛呀？"/"咋啦？")
+        self.assertEqual(HAManager.classify_wakeup_act("在吗辰辰"), "presence")
+        self.assertEqual(HAManager.classify_wakeup_act("你好辰辰"), "greeting")
+        self.assertEqual(HAManager.classify_wakeup_act("来辰辰"), "summon")
+        self.assertEqual(HAManager.classify_wakeup_act("诶辰辰"), "call")
+        self.assertEqual(HAManager.classify_wakeup_act("哎辰辰"), "call")
+        self.assertEqual(HAManager.classify_wakeup_act("辰辰辰辰"), "call")
+
+        HAManager._wakeup_bags.clear()
+        HAManager._recent_wakeup_phrases.clear()
+        presence_picks = [HAManager.pick_wakeup_reply("在吗辰辰") for _ in range(8)]
+        for p in presence_picks:
+            self.assertIn(p, HAManager.WAKEUP_ACT_POOLS["presence"])
+            self.assertNotIn("怎么", p)
+            self.assertNotIn("干嘛", p)
+            self.assertNotIn("咋啦", p)
+        # Anti-repeat: no two consecutive presence acks are identical
+        for i in range(1, len(presence_picks)):
+            self.assertNotEqual(presence_picks[i], presence_picks[i - 1])
+
+        summon_pick = HAManager.pick_wakeup_reply("来辰辰")
+        self.assertIn(summon_pick, HAManager.WAKEUP_ACT_POOLS["summon"])
+        greet_pick = HAManager.pick_wakeup_reply("你好辰辰")
+        self.assertIn(greet_pick, HAManager.WAKEUP_ACT_POOLS["greeting"])
+
+        # 2) SessionProsodyTracker: smooth continuity across light toggle & closing "好的"/"拜拜"
+        tracker = SessionProsodyTracker()
+        normal_pcm = (np.ones(16000, dtype=np.int16) * 4000).tobytes()
+
+        # Turn 1: quiet night (lights off at 00:53) -> gentle audible voice (vol=0.90, [soft],[gentle])
+        p1 = tracker.begin_turn(normal_pcm, "你这不是最低", {"is_quiet_night": True})
+        self.assertIsNotNone(p1)
+        assert p1 is not None
+        self.assertAlmostEqual(p1["volume"], 0.90, places=2)
+        self.assertEqual(p1["instructions"], ["[soft]", "[gentle]"])
+        tracker.commit_turn(p1)
+
+        # Turn 2: light just turned back ON (is_quiet_night=False) + short neutral closing "好的。"
+        # Volume glides smoothly (0.95, NOT snap to 1.00!) and carries gentle tone on closing turn!
+        p2 = tracker.begin_turn(normal_pcm, "好的。", {"is_quiet_night": False})
+        self.assertIsNotNone(p2)
+        assert p2 is not None
+        self.assertAlmostEqual(p2["volume"], 0.95, places=2)
+        self.assertEqual(p2["instructions"], ["[soft]", "[gentle]"])
+        p2_after_warm = tracker.apply_semantic_mood(p2, "warm", ["[warm]", "[relaxed]"])
+        self.assertEqual(p2_after_warm["instructions"], ["[soft]", "[gentle]"])
+        tracker.commit_turn(p2_after_warm)
+
+        # Turn 3: user shifts to playful banter in a normal room -> cheerful expressiveness works immediately!
+        p3 = tracker.begin_turn(normal_pcm, "哈哈你也太逗了", {"is_quiet_night": False})
+        p3_cheer = tracker.apply_semantic_mood(p3, "cheerful", ["[cheerful]", "[warm]"])
+        self.assertEqual(p3_cheer["instructions"], ["[cheerful]", "[warm]"])
+        tracker.commit_turn(p3_cheer)
+        self.assertEqual(tracker.gentle_carry_turns, 0)
 
     def test_reply_progress_slices_exact_heard_text_for_cjk_and_bilingual_barge_in(self):
         from core.services.audio.reply_progress import ReplyProgress

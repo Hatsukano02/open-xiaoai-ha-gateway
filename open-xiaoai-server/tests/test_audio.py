@@ -207,16 +207,37 @@ class AudioPipelineTest(unittest.TestCase):
             (12000 + 1920) * 2,
         )
 
-        # Physical acoustic guardrails ONLY: quiet_night & soft_whisper active;
-        # loud/fast speech (often frustration/complaints) NEVER overrides semantic mood to cheerful!
+        # Physical acoustic entrainment: soft_voice & quiet_night use audible [soft]/[gentle]
+        # (NEVER [whispering] + vol=0.72), compensate for upstream AEC AGC, and NEVER map loud speech to cheerful!
         soft_pcm = (np.ones(16000 * 2, dtype=np.int16) * 300).tobytes()
         p_night = _compute_utterance_prosody(soft_pcm, "帮我把灯关了吧", {"is_quiet_night": True})
-        self.assertEqual(p_night["mode"], "quiet_night")
+        self.assertEqual(p_night["mode"], "soft_voice")
         self.assertLess(p_night["speed"], 1.0)
-        self.assertLess(p_night["volume"], 0.85)
+        self.assertGreaterEqual(p_night["volume"], 0.84)
+        self.assertEqual(p_night["instructions"], ["[soft]", "[gentle]"])
+
+        normal_pcm = (np.ones(16000 * 2, dtype=np.int16) * 4000).tobytes()
+        p_night_normal = _compute_utterance_prosody(normal_pcm, "床头灯不够暗", {"is_quiet_night": True})
+        self.assertEqual(p_night_normal["mode"], "quiet_night")
+        self.assertGreaterEqual(p_night_normal["volume"], 0.88)
+        self.assertNotIn("[whispering]", p_night_normal["instructions"])
 
         p_whisper = _compute_utterance_prosody(soft_pcm, "小声问一下", {"is_quiet_night": False})
-        self.assertEqual(p_whisper["mode"], "soft_whisper")
+        self.assertEqual(p_whisper["mode"], "soft_voice")
+
+        # AGC-compensated physical softness: AEC pegged at 16x + conv_gain 1.5x -> post-AGC rms=2400 is actually soft!
+        agc_soft_pcm = (np.ones(16000 * 2, dtype=np.int16) * 2400).tobytes()
+        p_agc_soft = _compute_utterance_prosody(
+            agc_soft_pcm, "小声问一下", {"is_quiet_night": False}, aec_gain=16.0, conv_gain=1.5
+        )
+        self.assertIsNotNone(p_agc_soft)
+        self.assertEqual(p_agc_soft["mode"], "soft_voice")
+
+        # Normal speech under AEC gain=3.0x -> physical_rms=1000 -> no soft override
+        p_agc_normal = _compute_utterance_prosody(
+            normal_pcm, "开一下灯", {"is_quiet_night": False}, aec_gain=3.0, conv_gain=1.5
+        )
+        self.assertIsNone(p_agc_normal)
 
         loud_complaint_pcm = (np.ones(16000, dtype=np.int16) * 8000).tobytes()
         p_loud = _compute_utterance_prosody(

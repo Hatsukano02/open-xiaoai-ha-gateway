@@ -601,6 +601,94 @@ class HAManager:
     _last_filler_phrase: str = ""
     _recent_filler_phrases: list[str] = []
 
+    # Adjacency-pair wakeup reply pools partitioned by trigger speech-act (0ms cache-first, 2-turn anti-repeat shuffle).
+    WAKEUP_ACT_POOLS: dict[str, tuple[str, ...]] = {
+        "presence": (
+            "我在呢",
+            "嗯，我在",
+            "在呢，你说",
+            "嗯，我在呢",
+            "在呀，你说",
+        ),
+        "greeting": (
+            "嗨，我在呢",
+            "嗯，我在，你说",
+            "在呢，怎么啦？",
+            "你好呀，你说",
+            "嗯，我在",
+        ),
+        "summon": (
+            "来啦，你说",
+            "嗯，来啦",
+            "我在听，你说",
+            "好嘞，你说",
+            "来啦，怎么啦？",
+        ),
+        "call": (
+            "嗯？",
+            "嗯，你说",
+            "怎么啦？",
+            "我在听",
+            "在呢",
+        ),
+    }
+    WAKEUP_ACK_PHRASES: tuple[str, ...] = tuple(
+        dict.fromkeys(p for pool in WAKEUP_ACT_POOLS.values() for p in pool)
+    )
+    _wakeup_bags: dict[str, list[str]] = {}
+    _recent_wakeup_phrases: list[str] = []
+
+    @classmethod
+    def classify_wakeup_act(cls, text: str) -> str:
+        """Classify a closed-set wakeup keyword into its dialogue adjacency-pair speech act (0ms)."""
+        t = (text or "").strip().lower()
+        if not t:
+            return "call"
+        if any(cue in t for cue in ("在吗", "在不在", "还在吗", "在么", "醒着吗", "睡了吗")):
+            return "presence"
+        if any(cue in t for cue in ("你好", "您好", "哈喽", "hello", "早安", "早上好", "晚上好", "下午好", "嗨")):
+            return "greeting"
+        if any(cue in t for cue in ("过来", "帮我")) or t.startswith("来"):
+            return "summon"
+        return "call"
+
+    @classmethod
+    def pick_wakeup_reply(
+        cls,
+        text: str,
+        custom_call_pool: list[str] | tuple[str, ...] | None = None,
+    ) -> str:
+        """Pick an adjacency-pair matched wakeup acknowledgement using 2-turn anti-repeat shuffle."""
+        import random
+
+        act = cls.classify_wakeup_act(text)
+        if act == "call" and custom_call_pool:
+            pool = [str(p).strip() for p in custom_call_pool if str(p).strip()]
+        else:
+            pool = list(cls.WAKEUP_ACT_POOLS.get(act) or cls.WAKEUP_ACT_POOLS["call"])
+        if not pool:
+            return ""
+        if len(pool) == 1:
+            return pool[0]
+
+        bag_key = f"custom:{act}" if (act == "call" and custom_call_pool) else act
+        bag = [p for p in cls._wakeup_bags.get(bag_key, []) if p in pool]
+        if not bag:
+            bag = list(pool)
+            random.shuffle(bag)
+            recent_set = set(cls._recent_wakeup_phrases[-2:])
+            if len(bag) > 2 and bag[0] in recent_set:
+                for idx in range(1, len(bag)):
+                    if bag[idx] not in recent_set:
+                        bag[0], bag[idx] = bag[idx], bag[0]
+                        break
+            elif len(bag) > 1 and cls._recent_wakeup_phrases and bag[0] == cls._recent_wakeup_phrases[-1]:
+                bag.append(bag.pop(0))
+        phrase = bag.pop(0)
+        cls._wakeup_bags[bag_key] = bag
+        cls._recent_wakeup_phrases = (cls._recent_wakeup_phrases + [phrase])[-2:]
+        return phrase
+
     @classmethod
     def _resolve_filler_category(
         cls,
@@ -720,8 +808,23 @@ class HAManager:
         ):
             return 0
         cache = cls._get_tts_cache()
+        phrases_to_warm: list[str] = list(
+            dict.fromkeys((*cls.THINKING_FILLER_PHRASES, *cls.WAKEUP_ACK_PHRASES))
+        )
+        try:
+            from core.utils.config_loader import load_config_module
+
+            cfg_mod = load_config_module()
+            for attr in ("WAKEUP_CUSTOM_CALL_POOL", "WAKEUP_EXIT_REPLY_POOL"):
+                for p in getattr(cfg_mod, attr, None) or ():
+                    ps = str(p).strip()
+                    if ps and ps not in phrases_to_warm:
+                        phrases_to_warm.append(ps)
+        except Exception:
+            pass
+
         warmed = 0
-        for phrase in cls.THINKING_FILLER_PHRASES:
+        for phrase in phrases_to_warm:
             if cache.get(phrase, speaker=speaker_id, sample_rate=24000):
                 continue
             pcm = await synthesize_v3_pcm_bytes(
@@ -738,7 +841,7 @@ class HAManager:
                 warmed += 1
         if warmed:
             logger.info(
-                f"[TTS] Pre-warmed {warmed}/{len(cls.THINKING_FILLER_PHRASES)} thinking fillers into 24kHz PCM cache"
+                f"[TTS] Pre-warmed {warmed}/{len(phrases_to_warm)} cached speech phrases (fillers + wakeup acks) into 24kHz PCM cache"
             )
         return warmed
 

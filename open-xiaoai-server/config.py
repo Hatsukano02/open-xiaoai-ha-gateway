@@ -39,8 +39,16 @@ def _pick_reply(key: str, pool: list[str]) -> str:
 
 WAKEUP_KEYWORDS = _parse_wakeup_keywords()
 WAKEUP_REPLY = os.environ.get("WAKEUP_REPLY", "").strip()
-WAKEUP_REPLY_POOL = _parse_reply_pool(
-    WAKEUP_REPLY, ["嗯？", "干嘛呀？", "怎么啦？", "嗯，我在呢", "咋啦？"]
+WAKEUP_REPLY_ENABLED = WAKEUP_REPLY.lower() not in ("off", "none")
+WAKEUP_CUSTOM_CALL_POOL = (
+    _parse_reply_pool(WAKEUP_REPLY, [])
+    if (WAKEUP_REPLY and WAKEUP_REPLY_ENABLED)
+    else []
+)
+WAKEUP_REPLY_POOL = (
+    WAKEUP_CUSTOM_CALL_POOL
+    if WAKEUP_CUSTOM_CALL_POOL
+    else (["嗯？", "嗯，你说", "怎么啦？", "我在听", "在呢"] if WAKEUP_REPLY_ENABLED else [])
 )
 WAKEUP_EXIT_REPLY = os.environ.get("WAKEUP_EXIT_REPLY", "好哦，拜拜").strip()
 WAKEUP_EXIT_REPLY_POOL = _parse_reply_pool(
@@ -59,13 +67,22 @@ async def before_wakeup(speaker, text, source, app):
         for keyword, agent_id in AGENT_ROUTES.items():
             if keyword in text:
                 app.set_ha_agent_id(agent_id)
-                reply = _pick_reply(f"route:{keyword}", WAKEUP_REPLY_POOL) or f"{keyword}来了"
-                await HAManager.play_response_with_tts(reply)
+                if WAKEUP_REPLY_ENABLED:
+                    reply = (
+                        HAManager.pick_wakeup_reply(
+                            text, custom_call_pool=WAKEUP_CUSTOM_CALL_POOL
+                        )
+                        or f"{keyword}来了"
+                    )
+                    await HAManager.play_response_with_tts(reply)
                 return "ha"
 
-        reply = _pick_reply("wakeup", WAKEUP_REPLY_POOL)
-        if reply:
-            await HAManager.play_response_with_tts(reply)
+        if WAKEUP_REPLY_ENABLED:
+            reply = HAManager.pick_wakeup_reply(
+                text, custom_call_pool=WAKEUP_CUSTOM_CALL_POOL
+            )
+            if reply:
+                await HAManager.play_response_with_tts(reply)
         return "ha"
 
     if source == "xiaoai":
