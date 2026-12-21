@@ -330,6 +330,8 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         p_cat, _ = HAManager._pick_cached_filler([], cache, "spk", category="home_act")
         self.assertIn(p_cat, HAManager.THINKING_FILLER_POOLS["home_act"])
         self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])
+        self.assertNotIn("等下哈", HAManager.THINKING_FILLER_PHRASES)
+        self.assertNotIn("我看下天气预报", HAManager.THINKING_FILLER_PHRASES)
 
         # Verify zero consecutive duplicates across 12 picks in same category
         prev = ""

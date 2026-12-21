@@ -504,40 +504,39 @@ class HAManager:
             return reply, True
         return None
 
-    # Natural, restrained spoken filler pools partitioned by semantic intent (0ms local routing).
+    # Natural, human spoken filler pools partitioned by semantic intent (0ms local routing).
+    # Every phrase tells the user what 辰辰 is doing (zero blank-wait "等下哈" or AI-manual phrasing).
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
         "home_act": (
             "好，我去弄一下",
             "等我一下，这就去弄",
-            "稍等，我调一下",
+            "好嘞，我调一下",
         ),
         "home_query": (
-            "我看一下屋里情况",
-            "等下，我看下家里设备",
+            "等下，我看看屋里情况",
+            "我帮你瞅一眼",
         ),
         "calendar": (
-            "我看一下日程",
             "我翻一下日历",
-            "等下，我看下安排",
+            "等一下，我看看日程",
+            "等下，我翻下安排",
         ),
         "weather": (
-            "我看一下天气",
-            "等下，我查下天气",
-            "我看下天气预报",
+            "等一下，我查查天气",
+            "我帮你查下气温",
         ),
         "search": (
-            "我帮你查一下",
-            "等下，我搜一下",
-            "我上网查一下",
+            "等一下，我帮你查查",
+            "我帮你搜一下看看",
         ),
         "memory": (
+            "嗯，让我想想",
+            "等一下，我想想啊",
             "让我想一下",
-            "嗯，我想想",
-            "等下，我回忆一下",
         ),
         "general": (
-            "稍等一下",
-            "等下哈",
+            "等一下，我看看",
+            "等我一下，我看看啊",
         ),
     }
     THINKING_FILLER_PHRASES: tuple[str, ...] = tuple(
