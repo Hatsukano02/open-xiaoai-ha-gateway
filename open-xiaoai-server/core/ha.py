@@ -505,38 +505,58 @@ class HAManager:
         return None
 
     # Natural, human spoken filler pools partitioned by semantic intent (0ms local routing).
-    # Every phrase tells the user what 辰辰 is doing (zero blank-wait "等下哈" or AI-manual phrasing).
+    # 5-6 distinct phrases per pool so back-to-back turns stay fresh; every phrase tells the user
+    # what 辰辰 is doing (zero blank-wait "等下哈" or AI-manual phrasing).
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
         "home_act": (
             "好，我去弄一下",
             "等我一下，这就去弄",
             "好嘞，我调一下",
+            "行，我这就帮你弄",
+            "稍等，我这就去调",
         ),
         "home_query": (
             "等下，我看看屋里情况",
             "我帮你瞅一眼",
+            "等我瞄一眼屋里",
+            "我看看现在屋里咋样",
+            "等下，我确认下屋里状态",
         ),
         "calendar": (
             "我翻一下日历",
             "等一下，我看看日程",
             "等下，我翻下安排",
+            "我瞅一眼你日历",
+            "等我核对下日程",
         ),
         "weather": (
             "等一下，我查查天气",
             "我帮你查下气温",
+            "等我看看今天天气",
+            "我查一下外面天气",
+            "等下，我看看会冷不",
         ),
         "search": (
+            "稍等哈，我查查相关资料",
+            "我查查相关信息",
+            "等下，我去网上搜搜",
             "等一下，我帮你查查",
             "我帮你搜一下看看",
+            "等我上网翻一下",
         ),
         "memory": (
             "嗯，让我想想",
             "等一下，我想想啊",
             "让我想一下",
+            "嗯，我回忆一下",
+            "等我理一下头绪",
         ),
         "general": (
             "等一下，我看看",
             "等我一下，我看看啊",
+            "稍等，我琢磨一下",
+            "等下，我看一眼",
+            "我确认一下啊",
         ),
     }
     THINKING_FILLER_PHRASES: tuple[str, ...] = tuple(
@@ -544,6 +564,7 @@ class HAManager:
     )
     _filler_bags: dict[str, list[str]] = {}
     _last_filler_phrase: str = ""
+    _recent_filler_phrases: list[str] = []
 
     @classmethod
     def _resolve_filler_category(
@@ -611,11 +632,26 @@ class HAManager:
         if not bag:
             bag = list(cached_map.keys())
             random.shuffle(bag)
-            if len(bag) > 1 and bag[0] == cls._last_filler_phrase:
+            recent = list(cls._recent_filler_phrases[-2:])
+            if cls._last_filler_phrase and cls._last_filler_phrase not in recent:
+                recent.append(cls._last_filler_phrase)
+            recent_set = set(recent)
+            if len(bag) > 2 and bag[0] in recent_set:
+                for idx in range(1, len(bag)):
+                    if bag[idx] not in recent_set:
+                        bag[0], bag[idx] = bag[idx], bag[0]
+                        break
+            if len(bag) > 3 and cls._last_filler_phrase and bag[1] == cls._last_filler_phrase:
+                for idx in range(2, len(bag)):
+                    if bag[idx] != cls._last_filler_phrase:
+                        bag[1], bag[idx] = bag[idx], bag[1]
+                        break
+            elif len(bag) > 1 and bag[0] == cls._last_filler_phrase:
                 bag.append(bag.pop(0))
         phrase = bag.pop(0)
         cls._filler_bags[cat] = bag
         cls._last_filler_phrase = phrase
+        cls._recent_filler_phrases = (cls._recent_filler_phrases + [phrase])[-2:]
         return phrase, cached_map[phrase]
 
     @classmethod

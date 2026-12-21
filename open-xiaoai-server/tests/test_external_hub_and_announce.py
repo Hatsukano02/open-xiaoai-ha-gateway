@@ -312,7 +312,10 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
 
         HAManager._filler_bags.clear()
         HAManager._last_filler_phrase = ""
+        HAManager._recent_filler_phrases.clear()
         cache = _FakeCache()
+        for cat, pool in HAManager.THINKING_FILLER_POOLS.items():
+            self.assertGreaterEqual(len(pool), 5, f"pool {cat} should have >=5 phrases")
 
         # Verify tool-category routing
         p_cal, _ = HAManager._pick_cached_filler(["calendar_control"], cache, "spk")
@@ -333,12 +336,16 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("等下哈", HAManager.THINKING_FILLER_PHRASES)
         self.assertNotIn("我看下天气预报", HAManager.THINKING_FILLER_PHRASES)
 
-        # Verify zero consecutive duplicates across 12 picks in same category
-        prev = ""
-        for _ in range(12):
-            phrase, _ = HAManager._pick_cached_filler(["web_search"], cache, "spk")
-            self.assertNotEqual(phrase, prev)
-            prev = phrase
+        # Verify zero repeats within 2 consecutive turns across 18 picks in same category
+        HAManager._filler_bags.clear()
+        HAManager._last_filler_phrase = ""
+        HAManager._recent_filler_phrases.clear()
+        drawn = [HAManager._pick_cached_filler(["web_search"], cache, "spk")[0] for _ in range(18)]
+        self.assertEqual(len(set(drawn[:6])), 6)
+        for i in range(1, len(drawn)):
+            self.assertNotEqual(drawn[i], drawn[i - 1])
+            if i >= 2:
+                self.assertNotEqual(drawn[i], drawn[i - 2])
 
     async def test_proactive_start_conversation_and_barge_in_modes(self):
         from core.ha_conversation import HAAssistConversationController
