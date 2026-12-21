@@ -504,10 +504,24 @@ class HAManager:
             return reply, True
         return None
 
-    # Natural, human spoken filler pools partitioned by semantic intent (0ms local routing).
+    # Natural, human spoken filler pools partitioned by fine-grained tool-action intent (JEV -> pool -> 2-turn anti-repeat shuffle).
     # 5-6 distinct phrases per pool so back-to-back turns stay fresh; every phrase tells the user
-    # what 辰辰 is doing (zero blank-wait "等下哈" or AI-manual phrasing).
+    # what 辰辰 is doing (zero blank-wait "等下哈", zero season/date/on-off bias, zero AI-manual phrasing).
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
+        "home_light": (
+            "好嘞，我弄下灯",
+            "等一下，我调下灯光",
+            "行，我这就弄灯",
+            "好，我给你调下灯",
+            "稍等，我处理下灯光",
+        ),
+        "home_ac": (
+            "好，我调下空调",
+            "等一下，我弄下空调",
+            "行，我这就调空调",
+            "好嘞，我给你调空调",
+            "稍等，我处理下空调",
+        ),
         "home_act": (
             "好，我去弄一下",
             "等我一下，这就去弄",
@@ -522,12 +536,19 @@ class HAManager:
             "我看看现在屋里咋样",
             "等下，我确认下屋里状态",
         ),
-        "calendar": (
+        "cal_read": (
             "我翻一下日历",
             "等一下，我看看日程",
             "等下，我翻下安排",
             "我瞅一眼你日历",
             "等我核对下日程",
+        ),
+        "cal_write": (
+            "好，我给你改下日程",
+            "等一下，我更新下日历",
+            "行，我帮你处理下日程",
+            "等下，我给你弄下日历",
+            "稍等，我把日程同步下",
         ),
         "weather": (
             "等一下，我查查天气",
@@ -544,12 +565,26 @@ class HAManager:
             "我帮你搜一下看看",
             "等我上网翻一下",
         ),
-        "memory": (
+        "mem_recall": (
             "嗯，让我想想",
             "等一下，我想想啊",
             "让我想一下",
             "嗯，我回忆一下",
             "等我理一下头绪",
+        ),
+        "mem_save": (
+            "好嘞，我记下来",
+            "嗯，我帮你记上",
+            "行，我记一下啊",
+            "等一下，我存进备忘里",
+            "好，我这就记下来",
+        ),
+        "setup": (
+            "好，我给你设一下",
+            "等下，我帮你配一下",
+            "行，我这就给你设",
+            "稍等，我帮你配好",
+            "等我一下，我给你弄上",
         ),
         "general": (
             "等一下，我看看",
@@ -573,27 +608,37 @@ class HAManager:
         category: str = "",
     ) -> str:
         clean_cat = (category or "").strip().lower()
-        if clean_cat == "home":
-            clean_cat = "home_query"
+        cat_aliases = {
+            "home": "home_query",
+            "calendar": "cal_read",
+            "memory": "mem_recall",
+        }
+        clean_cat = cat_aliases.get(clean_cat, clean_cat)
         if clean_cat in cls.THINKING_FILLER_POOLS:
             return clean_cat
         names = [str(n or "").lower() for n in (tool_names or [])]
         if any("calendar" in n or "caldav" in n for n in names):
-            return "calendar"
+            return "cal_read"
         if any("weather" in n for n in names):
             return "weather"
         if any("search" in n or "web" in n for n in names):
             return "search"
+        if any("save_memory" in n for n in names):
+            return "mem_save"
         if any("memory" in n or "recall" in n for n in names):
-            return "memory"
+            return "mem_recall"
+        if any(k in n for n in names for k in ("dispatch_hub_task", "cron", "schedule", "automation", "scene", "setup")):
+            return "setup"
+        if any("light__hasslightset" in n for n in names):
+            return "home_light"
+        if any("climate__hassclimate" in n for n in names):
+            return "home_ac"
         if any(
             n in (
                 "speaker_control",
                 "homeassistant__call_action",
                 "intent__hassturnon",
                 "intent__hassturnoff",
-                "light__hasslightset",
-                "climate__hassclimatesettemperature",
             )
             for n in names
         ):
@@ -767,7 +812,11 @@ class HAManager:
 
     @classmethod
     async def _process_via_external_hub(
-        cls, text: str, on_sentence: Any = None, on_mood: Any = None
+        cls,
+        text: str,
+        on_sentence: Any = None,
+        on_mood: Any = None,
+        upstream_ms: float = 0.0,
     ) -> tuple[Optional[str], bool]:
         """Delegate turn to host-native 3-track hybrid hub (MLX edge + cloud + Hermes)."""
         import random
@@ -802,6 +851,7 @@ class HAManager:
             on_tool_start=_on_tool_start if filler_enabled else None,
             on_sentence=on_sentence,
             on_mood=on_mood,
+            upstream_ms=upstream_ms,
         )
         cls.last_error_kind = ExternalHubClient.last_error_kind
         cls.last_turn_action = ExternalHubClient.last_turn_action
@@ -810,7 +860,11 @@ class HAManager:
 
     @classmethod
     async def process(
-        cls, text: str, on_sentence: Any = None, on_mood: Any = None
+        cls,
+        text: str,
+        on_sentence: Any = None,
+        on_mood: Any = None,
+        upstream_ms: float = 0.0,
     ) -> tuple[Optional[str], bool]:
         """Route text through external_hub (host 3-track hybrid) OR L1/L2 OCG/HA.
 
@@ -828,7 +882,7 @@ class HAManager:
         # Step 0: Host-native 3-track hybrid hub (Apple M6 MLX edge + cloud + Hermes)
         if cls._l2_mode == "external_hub" and ExternalHubClient.is_configured():
             reply, cont = await cls._process_via_external_hub(
-                text, on_sentence=on_sentence, on_mood=on_mood
+                text, on_sentence=on_sentence, on_mood=on_mood, upstream_ms=upstream_ms
             )
             if reply is not None or cls.last_error_kind != "request_failed":
                 return reply, cont
@@ -975,13 +1029,22 @@ class HAManager:
 
     @classmethod
     async def send_with_status(
-        cls, text: str, on_sentence: Any = None, on_mood: Any = None
+        cls,
+        text: str,
+        on_sentence: Any = None,
+        on_mood: Any = None,
+        upstream_ms: float = 0.0,
     ) -> tuple[Optional[str], bool]:
         """Send text to HA / OCG and return ``(reply_text, continue_conversation)``."""
         full_text = text
         if cls._rule_prompt and cls._l2_mode == "ha_agent":
             full_text = text + "\n" + cls._rule_prompt
-        return await cls.process(full_text, on_sentence=on_sentence, on_mood=on_mood)
+        return await cls.process(
+            full_text,
+            on_sentence=on_sentence,
+            on_mood=on_mood,
+            upstream_ms=upstream_ms,
+        )
 
     @classmethod
     async def send_and_play_reply(

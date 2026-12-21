@@ -81,6 +81,7 @@ class TTSAndSpeakerTest(unittest.TestCase):
         pushed: list[bytes] = []
         sent_ws_json: list[dict] = []
         first_audio_called = [0]
+        filler_reported_bytes: list[int] = []
 
         class _FakePlayer:
             def __init__(self, sample_rate, playback_token):
@@ -143,15 +144,22 @@ class TTSAndSpeakerTest(unittest.TestCase):
                     playback_token=7,
                     barge_in_event=barge,
                     on_first_audio=lambda: first_audio_called.__setitem__(0, first_audio_called[0] + 1),
+                    on_filler_pushed=filler_reported_bytes.append,
                 )
             return ok
 
         ok = asyncio.run(_run())
         self.assertTrue(ok)
         self.assertEqual(first_audio_called[0], 1)
-        # Cached filler PCM pushed first directly to player; ONLY main text sent to Doubao WS!
+        # Cached filler PCM pushed first, followed by 380ms (18,240B) acoustic breathing silence,
+        # then live WS PCM — and ReplyProgress accounts for both filler + breathing gap bytes!
+        expected_gap = 18240
         self.assertEqual(pushed[0], b"\x11\x22" * 100)
-        self.assertEqual(pushed[1], b"\xAA\xBB" * 50)
+        gap_pcm = b"".join(pushed[1:-1])
+        self.assertEqual(len(gap_pcm), expected_gap)
+        self.assertEqual(gap_pcm, b"\x00" * expected_gap)
+        self.assertEqual(pushed[-1], b"\xAA\xBB" * 50)
+        self.assertEqual(filler_reported_bytes, [len(b"\x11\x22" * 100) + expected_gap])
         ws_texts = [m["content"] for m in sent_ws_json if m.get("event") == "text"]
         self.assertEqual(ws_texts, ["正文回复。"])
 

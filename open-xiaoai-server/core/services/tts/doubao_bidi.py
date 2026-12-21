@@ -50,6 +50,21 @@ TTS3_HTTP_URL_PREFIX = "https://voice.cn-beijing.volces.com/api/v3/text-to-speec
 _BARGE_SENTINEL = object()
 
 
+def filler_breathing_gap_bytes(sample_rate: int = 24000) -> int:
+    """Return even int16-mono zero-PCM byte length for the post-filler breathing pause.
+
+    Prevents 0ms acoustic phrase collision between a pre-cached filler chunk and the
+    first live Doubao TTS PCM frame (default 380ms -> 18,240 bytes @ 24kHz mono int16).
+    """
+    try:
+        raw_ms = float(os.environ.get("FILLER_BREATHING_GAP_MS", "380") or "380")
+    except (TypeError, ValueError):
+        raw_ms = 380.0
+    gap_ms = max(0.0, min(1000.0, raw_ms))
+    samples = int(round(max(1, int(sample_rate)) * gap_ms / 1000.0))
+    return samples * 2
+
+
 @dataclass(frozen=True)
 class CachedPcmChunk:
     """Pre-synthesized 24kHz mono int16 PCM played inline on the active PcmStreamPlayer (0ms, bypasses WS buffering)."""
@@ -362,7 +377,8 @@ class DoubaoBidiSession:
                 except Exception:
                     pass
             # Push pre-cached 24kHz PCM directly onto the SAME PcmStreamPlayer
-            # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!).
+            # track (0ms latency, zero WS buffering, full AEC3 barge-in & live ducking!),
+            # followed by a natural acoustic breathing pause before live TTS audio.
             pushed_bytes = 0
             step = 4800  # 100ms @ 24kHz int16 mono for responsive ducking
             for off in range(0, len(pcm), step):
@@ -373,8 +389,17 @@ class DoubaoBidiSession:
                 self.audio_bytes += len(seg)
                 pushed_bytes += len(seg)
                 await player.push(_scale_pcm16(seg, cur_gain))
+            gap_bytes = filler_breathing_gap_bytes(self.sample_rate)
+            if gap_bytes > 0 and not barge_in_event.is_set():
+                rem = gap_bytes
+                while rem > 0 and not barge_in_event.is_set():
+                    n = min(step, rem)
+                    self.audio_bytes += n
+                    pushed_bytes += n
+                    await player.push(b"\x00" * n)
+                    rem -= n
             logger.info(
-                f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)} bytes): {chunk.text}"
+                f"[TTS-Bidi] 0ms cached filler pushed ({len(pcm)}+{gap_bytes} gap bytes): {chunk.text}"
             )
             if on_filler_pushed is not None and pushed_bytes > 0:
                 try:

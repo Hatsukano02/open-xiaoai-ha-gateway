@@ -219,6 +219,8 @@ class HAAssistConversationController:
         self._speech_generation: int = 0
         # Optional one-shot idle timeout override (e.g. shorter 8s window after proactive prompt)
         self._next_turn_timeout: int | None = None
+        # Monotonic timestamp of the user's last voiced audio frame for true perceived-silence alignment
+        self._last_speech_end_monotonic: float = 0.0
 
     def enqueue_initial_text(self, text: str) -> None:
         """Queue a one-shot utterance captured immediately after KWS barge-in."""
@@ -487,6 +489,8 @@ class HAAssistConversationController:
         # 1. Obtain user utterance (One-Shot initial text OR live VAD + ASR)
         speech_bytes: bytes | None = None
         adopted_spec: dict | None = None
+        upstream_ms: float = 0.0
+        self._last_speech_end_monotonic = 0.0
         if self._pending_initial_text:
             text = self._pending_initial_text
             self._pending_initial_text = None
@@ -565,6 +569,11 @@ class HAAssistConversationController:
                 if not text:
                     logger.debug("ASR empty, retrying", module=self.LOG_MODULE)
                     return "continue"
+                if self._last_speech_end_monotonic > 0.0:
+                    upstream_ms = max(
+                        0.0,
+                        min(4000.0, (time.monotonic() - self._last_speech_end_monotonic) * 1000.0),
+                    )
                 logger.user_speech(text, module=self.LOG_MODULE)
 
         # Compute physical acoustic comfort guardrail from Hub WorldState atmosphere
@@ -652,19 +661,19 @@ class HAAssistConversationController:
                 != getattr(self.backend, "XIAOAI_TTS_SPEAKER", "xiaoai")
             )
             supports_mood = "on_mood" in sig_params
+            supports_upstream = "upstream_ms" in sig_params
             on_mood_cb = self._make_mood_updater(turn_state, streamed_flag, supports_streaming)
 
             async def _run_backend():
                 try:
-                    if supports_streaming and supports_mood:
-                        return await self.backend.send_with_status(
-                            text, on_sentence=_on_sentence, on_mood=on_mood_cb
-                        )
+                    kw: dict = {}
                     if supports_streaming:
-                        return await self.backend.send_with_status(
-                            text, on_sentence=_on_sentence
-                        )
-                    return await self.backend.send_with_status(text)
+                        kw["on_sentence"] = _on_sentence
+                    if supports_streaming and supports_mood:
+                        kw["on_mood"] = on_mood_cb
+                    if supports_upstream and upstream_ms > 0.0:
+                        kw["upstream_ms"] = upstream_ms
+                    return await self.backend.send_with_status(text, **kw)
                 finally:
                     sentence_queue.put_nowait(None)
                     first_chunk_ready.set()
@@ -1072,6 +1081,7 @@ class HAAssistConversationController:
             """Voice detected — save initial buffer, start recording, wait for silence."""
             nonlocal is_recording, armed
             armed = True
+            self._last_speech_end_monotonic = time.monotonic()
             recording_frames.append(speech_buffer)
             is_recording = True
             if self._loop is not None:
@@ -1161,6 +1171,7 @@ class HAAssistConversationController:
         def _recording_speech_frame(frames):
             nonlocal trailing_silence_frames, smart_turn_checked, extra_patience_used
             if is_recording:
+                self._last_speech_end_monotonic = time.monotonic()
                 raw = bytes(frames)
                 recording_frames.append(raw)
                 _push_asr_chunk(raw)
@@ -1711,15 +1722,17 @@ class HAAssistConversationController:
                         break
                 if barge_in_state["triggered"]:
                     break
-                from core.services.tts.doubao_bidi import CachedPcmChunk
+                from core.services.tts.doubao_bidi import CachedPcmChunk, filler_breathing_gap_bytes
 
                 if isinstance(segment, CachedPcmChunk):
                     last_played_text = segment.text
-                    progress.add_filler_bytes(len(segment.pcm))
+                    gap_bytes = filler_breathing_gap_bytes(24000)
+                    pcm_with_gap = segment.pcm + (b"\x00" * gap_bytes if gap_bytes > 0 else b"")
+                    progress.add_filler_bytes(len(pcm_with_gap))
                     _mark_playback_started()
                     try:
                         await open_xiaoai_server.play_pcm(
-                            segment.pcm,
+                            pcm_with_gap,
                             sample_rate=24000,
                             playback_token=self._playback_token,
                         )

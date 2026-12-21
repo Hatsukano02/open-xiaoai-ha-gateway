@@ -191,8 +191,10 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
                 on_tool_start=lambda t: fillers.append(t),
                 on_sentence=lambda c: clauses.append(c),
                 on_mood=lambda m, ins: moods.append((m, ins)),
+                upstream_ms=1120.4,
             )
         self.assertEqual(reply, "明天下午两点半有日程。")
+        self.assertEqual(fake_session.post.call_args.kwargs["json"]["upstream_ms"], 1120.4)
         self.assertEqual(moods, [("gentle", ["[soft]", "[gentle]"])])
         self.assertEqual(ExternalHubClient.last_tts_mood, "gentle")
         self.assertEqual(fillers, [["calendar_control"]])
@@ -317,19 +319,33 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         for cat, pool in HAManager.THINKING_FILLER_POOLS.items():
             self.assertGreaterEqual(len(pool), 5, f"pool {cat} should have >=5 phrases")
 
-        # Verify tool-category routing
+        # Verify fine-grained tool-action & alias routing across all 12 pools
         p_cal, _ = HAManager._pick_cached_filler(["calendar_control"], cache, "spk")
-        self.assertIn(p_cal, HAManager.THINKING_FILLER_POOLS["calendar"])
+        self.assertIn(p_cal, HAManager.THINKING_FILLER_POOLS["cal_read"])
+        p_cal_w, _ = HAManager._pick_cached_filler([], cache, "spk", category="cal_write")
+        self.assertIn(p_cal_w, HAManager.THINKING_FILLER_POOLS["cal_write"])
+        p_cal_alias, _ = HAManager._pick_cached_filler([], cache, "spk", category="calendar")
+        self.assertIn(p_cal_alias, HAManager.THINKING_FILLER_POOLS["cal_read"])
         p_w, _ = HAManager._pick_cached_filler(["get_weather"], cache, "spk")
         self.assertIn(p_w, HAManager.THINKING_FILLER_POOLS["weather"])
         p_s, _ = HAManager._pick_cached_filler(["web_search"], cache, "spk")
         self.assertIn(p_s, HAManager.THINKING_FILLER_POOLS["search"])
-        p_m, _ = HAManager._pick_cached_filler(["recall_memory"], cache, "spk")
-        self.assertIn(p_m, HAManager.THINKING_FILLER_POOLS["memory"])
+        p_mr, _ = HAManager._pick_cached_filler(["recall_memory"], cache, "spk")
+        self.assertIn(p_mr, HAManager.THINKING_FILLER_POOLS["mem_recall"])
+        p_ms, _ = HAManager._pick_cached_filler(["save_memory"], cache, "spk")
+        self.assertIn(p_ms, HAManager.THINKING_FILLER_POOLS["mem_save"])
         p_h, _ = HAManager._pick_cached_filler(["homeassistant__GetLiveContext"], cache, "spk")
         self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home_query"])
+        p_l, _ = HAManager._pick_cached_filler(["light__HassLightSet"], cache, "spk")
+        self.assertIn(p_l, HAManager.THINKING_FILLER_POOLS["home_light"])
+        p_ac, _ = HAManager._pick_cached_filler(["climate__HassClimateSetTemperature"], cache, "spk")
+        self.assertIn(p_ac, HAManager.THINKING_FILLER_POOLS["home_ac"])
         p_act, _ = HAManager._pick_cached_filler(["intent__HassTurnOff"], cache, "spk")
         self.assertIn(p_act, HAManager.THINKING_FILLER_POOLS["home_act"])
+        p_setup, _ = HAManager._pick_cached_filler(["dispatch_hub_task"], cache, "spk")
+        self.assertIn(p_setup, HAManager.THINKING_FILLER_POOLS["setup"])
+        p_setup_cat, _ = HAManager._pick_cached_filler([], cache, "spk", category="setup")
+        self.assertIn(p_setup_cat, HAManager.THINKING_FILLER_POOLS["setup"])
         p_cat, _ = HAManager._pick_cached_filler([], cache, "spk", category="home_act")
         self.assertIn(p_cat, HAManager.THINKING_FILLER_POOLS["home_act"])
         self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])

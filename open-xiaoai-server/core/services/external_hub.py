@@ -77,6 +77,7 @@ class ExternalHubClient:
         on_tool_start: Any = None,
         on_sentence: Any = None,
         on_mood: Any = None,
+        upstream_ms: float = 0.0,
     ) -> Optional[str]:
         """Stream a voice turn from the host hub over NDJSON."""
         cls.last_error_kind = None
@@ -90,7 +91,9 @@ class ExternalHubClient:
             cls.last_error_kind = "request_failed"
             return None
 
-        payload = {"text": text, "session_key": session_key or "default"}
+        payload: dict[str, Any] = {"text": text, "session_key": session_key or "default"}
+        if upstream_ms and upstream_ms > 0:
+            payload["upstream_ms"] = round(float(upstream_ms), 1)
         final_reply = ""
         try:
             http = await cls._get_session()
