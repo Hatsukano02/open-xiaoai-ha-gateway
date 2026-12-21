@@ -188,10 +188,10 @@ class DoubaoBidiSession:
         self.eof_seen: bool = False
         try:
             self.max_idle_before_first_text_s: float = float(
-                os.environ.get("DOUBAO_TTS_WS_MAX_IDLE_S", "6.0") or "6.0"
+                os.environ.get("DOUBAO_TTS_WS_MAX_IDLE_S", "8.0") or "8.0"
             )
         except (TypeError, ValueError):
-            self.max_idle_before_first_text_s = 6.0
+            self.max_idle_before_first_text_s = 8.0
 
     @classmethod
     async def _get_http_session(cls) -> aiohttp.ClientSession:

@@ -351,6 +351,12 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])
         self.assertNotIn("等下哈", HAManager.THINKING_FILLER_PHRASES)
         self.assertNotIn("我看下天气预报", HAManager.THINKING_FILLER_PHRASES)
+        # Guard against verb anomalies, ticket-jargon, or out-of-place phrasing
+        for banned in ("翻下天气", "翻下安排", "上网翻一下", "琢磨一下", "处理下", "配一下", "配好", "存进备忘", "理一下头绪", "瞄一眼"):
+            self.assertFalse(
+                any(banned in p for p in HAManager.THINKING_FILLER_PHRASES),
+                f"Banned awkward phrase fragment {banned!r} found in THINKING_FILLER_PHRASES",
+            )
 
         # Verify zero repeats within 2 consecutive turns across 18 picks in same category
         HAManager._filler_bags.clear()

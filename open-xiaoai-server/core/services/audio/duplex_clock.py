@@ -105,7 +105,7 @@ class DuplexFrameClock:
         self,
         *,
         window_ms: int = 480,
-        min_voiced_frames: int = 2,
+        min_voiced_frames: int = 5,
         pre_roll_frames: int = 3,
     ) -> bytes | None:
         """Return lossless opening PCM if the user started speaking in the trailing playback window.
