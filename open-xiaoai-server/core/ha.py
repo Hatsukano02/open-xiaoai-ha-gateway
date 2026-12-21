@@ -504,8 +504,17 @@ class HAManager:
             return reply, True
         return None
 
-    # Natural, restrained spoken filler pools partitioned by tool category (0ms local routing).
+    # Natural, restrained spoken filler pools partitioned by semantic intent (0ms local routing).
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
+        "home_act": (
+            "好，我去弄一下",
+            "等我一下，这就去弄",
+            "稍等，我调一下",
+        ),
+        "home_query": (
+            "我看一下屋里情况",
+            "等下，我看下家里设备",
+        ),
         "calendar": (
             "我看一下日程",
             "我翻一下日历",
@@ -526,15 +535,9 @@ class HAManager:
             "嗯，我想想",
             "等下，我回忆一下",
         ),
-        "home": (
-            "我看一下家里设备",
-            "等下，我看下屋里情况",
-        ),
         "general": (
             "稍等一下",
-            "等下，我看看",
-            "我确认一下",
-            "让我想一下",
+            "等下哈",
         ),
     }
     THINKING_FILLER_PHRASES: tuple[str, ...] = tuple(
@@ -544,7 +547,16 @@ class HAManager:
     _last_filler_phrase: str = ""
 
     @classmethod
-    def _resolve_filler_category(cls, tool_names: list[str] | None) -> str:
+    def _resolve_filler_category(
+        cls,
+        tool_names: list[str] | None,
+        category: str = "",
+    ) -> str:
+        clean_cat = (category or "").strip().lower()
+        if clean_cat == "home":
+            clean_cat = "home_query"
+        if clean_cat in cls.THINKING_FILLER_POOLS:
+            return clean_cat
         names = [str(n or "").lower() for n in (tool_names or [])]
         if any("calendar" in n or "caldav" in n for n in names):
             return "calendar"
@@ -554,8 +566,20 @@ class HAManager:
             return "search"
         if any("memory" in n or "recall" in n for n in names):
             return "memory"
-        if any("home" in n or "ha_" in n or "device" in n for n in names):
-            return "home"
+        if any(
+            n in (
+                "speaker_control",
+                "homeassistant__call_action",
+                "intent__hassturnon",
+                "intent__hassturnoff",
+                "light__hasslightset",
+                "climate__hassclimatesettemperature",
+            )
+            for n in names
+        ):
+            return "home_act"
+        if any("home" in n or "ha_" in n or "history" in n or "device" in n for n in names):
+            return "home_query"
         return "general"
 
     @classmethod
@@ -564,11 +588,12 @@ class HAManager:
         tool_names: list[str] | None,
         cache: Any,
         speaker_id: str,
+        category: str = "",
     ) -> Optional[tuple[str, bytes]]:
         """Pick a context-matched cached PCM filler using shuffle-without-immediate-repeat."""
         import random
 
-        cat = cls._resolve_filler_category(tool_names)
+        cat = cls._resolve_filler_category(tool_names, category=category)
         pool = cls.THINKING_FILLER_POOLS.get(cat) or cls.THINKING_FILLER_POOLS["general"]
         cached_map: dict[str, bytes] = {}
         for p in pool:
@@ -718,12 +743,12 @@ class HAManager:
             "0", "false", "no", "off"
         )
 
-        def _on_tool_start(tool_names: list[str]) -> None:
+        def _on_tool_start(tool_names: list[str], category: str = "") -> None:
             if not filler_enabled or on_sentence is None:
                 return
             cache = cls._get_tts_cache()
             _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
-            picked = cls._pick_cached_filler(tool_names, cache, speaker_id)
+            picked = cls._pick_cached_filler(tool_names, cache, speaker_id, category=category)
             if picked:
                 phrase, pcm = picked
                 try:

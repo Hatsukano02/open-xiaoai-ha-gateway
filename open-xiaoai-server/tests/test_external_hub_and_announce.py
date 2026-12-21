@@ -324,7 +324,12 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         p_m, _ = HAManager._pick_cached_filler(["recall_memory"], cache, "spk")
         self.assertIn(p_m, HAManager.THINKING_FILLER_POOLS["memory"])
         p_h, _ = HAManager._pick_cached_filler(["homeassistant__GetLiveContext"], cache, "spk")
-        self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home"])
+        self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home_query"])
+        p_act, _ = HAManager._pick_cached_filler(["intent__HassTurnOff"], cache, "spk")
+        self.assertIn(p_act, HAManager.THINKING_FILLER_POOLS["home_act"])
+        p_cat, _ = HAManager._pick_cached_filler([], cache, "spk", category="home_act")
+        self.assertIn(p_cat, HAManager.THINKING_FILLER_POOLS["home_act"])
+        self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])
 
         # Verify zero consecutive duplicates across 12 picks in same category
         prev = ""

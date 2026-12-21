@@ -117,8 +117,16 @@ class ExternalHubClient:
                         continue
                     etype = ev.get("type")
                     if etype == "filler" and on_tool_start is not None:
+                        tools_val = ev.get("tools") or []
+                        cat_val = str(ev.get("category") or "").strip().lower()
                         try:
-                            on_tool_start(ev.get("tools") or [])
+                            if cat_val:
+                                try:
+                                    on_tool_start(tools_val, cat_val)
+                                except TypeError:
+                                    on_tool_start(tools_val)
+                            else:
+                                on_tool_start(tools_val)
                         except Exception:
                             pass
                     elif etype == "tts_mood":
