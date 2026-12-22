@@ -48,11 +48,11 @@ WAKEUP_CUSTOM_CALL_POOL = (
 WAKEUP_REPLY_POOL = (
     WAKEUP_CUSTOM_CALL_POOL
     if WAKEUP_CUSTOM_CALL_POOL
-    else (["嗯？", "嗯，你说", "怎么啦？", "我在听", "在呢"] if WAKEUP_REPLY_ENABLED else [])
+    else (["哎，怎么啦？", "嗯，你说", "在呢，怎么啦？", "哎，在呢", "怎么啦？"] if WAKEUP_REPLY_ENABLED else [])
 )
 WAKEUP_EXIT_REPLY = os.environ.get("WAKEUP_EXIT_REPLY", "好哦，拜拜").strip()
 WAKEUP_EXIT_REPLY_POOL = _parse_reply_pool(
-    WAKEUP_EXIT_REPLY, ["好哦，拜拜", "嗯呐，拜拜", "拜拜啦", "好嘛，拜拜", "嗯，拜拜"]
+    WAKEUP_EXIT_REPLY, ["好哦，拜拜", "行，有事再叫我", "拜拜啦", "好嘞，先忙吧", "嗯，有事喊我"]
 )
 
 # 单角色默认留空（如需多唤醒词分流不同 HA Agent，可按需填入）

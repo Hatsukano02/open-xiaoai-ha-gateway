@@ -504,73 +504,151 @@ class HAManager:
             return reply, True
         return None
 
-    # Natural, human spoken filler pools partitioned by fine-grained tool-action intent (JEV -> pool -> 2-turn anti-repeat shuffle).
-    # 5-6 distinct phrases per pool: 100% natural Chinese verb-object collocations, zero blank-wait "等下哈",
-    # zero season/date/on-off/CRUD bias, zero ticket-jargon ("处理/同步/配一下") or verb anomalies ("翻天气").
+    # Natural, equal-companion spoken filler pools partitioned by fine-grained Scheme B+ action/query intent
+    # (JEV type-safe query_target / act_target -> pool -> 2-turn anti-repeat shuffle).
+    # 5-6 distinct phrases per pool: warm everyday Mandarin, zero servile/assistant tone, zero "看屋里",
+    # zero ticket-jargon ("操作下/核对/确认/配好") or written-style words ("光色/明暗/相关资料").
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
-        "home_light": (
-            "好嘞，我调下灯",
-            "等一下，我看下灯光",
-            "行，我这就去调灯",
-            "好，我帮你调下灯",
-            "稍等，我给你看下灯",
+        "light_on": (
+            "好嘞，这就给你开灯",
+            "好，我帮你把灯打开",
+            "行，我这就去开灯",
+            "等下，我把灯打开",
+            "好嘞，我给你开灯",
         ),
-        "home_ac": (
-            "等一下，我看下空调",
+        "light_off": (
+            "好嘞，这就给你关灯",
+            "好，我帮你把灯关上",
+            "行，我这就去关灯",
+            "等下，我把灯关了",
+            "好嘞，我给你关灯",
+        ),
+        "light_dim": (
+            "好，我帮你调下亮度",
+            "好嘞，这就帮你调亮度",
+            "等下，我把灯光调一下",
+            "行，这就给你调亮度",
+            "稍等，我调一下亮度",
+        ),
+        "light_color": (
+            "好，我帮你调下色温",
+            "好嘞，我帮你换下灯光模式",
+            "行，我给你调下灯光模式",
+            "等下，我给你调下灯光",
+            "稍等，我帮你把灯光调一下",
+        ),
+        "light_adjust": (
+            "好嘞，我帮你调下灯",
+            "等一等，我看下灯光哈",
+            "行，我这就去调灯",
+            "好，我给你把灯弄好",
+            "稍等，我帮你看下灯",
+        ),
+        "ac_on": (
+            "好嘞，这就给你开空调",
+            "好，我帮你把空调打开",
+            "行，我这就去开空调",
+            "等下，我把空调打开",
+            "好嘞，我给你开空调",
+        ),
+        "ac_off": (
+            "好嘞，这就给你关空调",
+            "好，我帮你把空调关了",
+            "行，我这就去关空调",
+            "等下，我把空调关上",
+            "好嘞，我给你关空调",
+        ),
+        "ac_heat": (
+            "好嘞，我给你开制热",
+            "好，这就帮你切制热",
+            "行，我把制热打开",
+            "等下，我给你调到制热",
+            "好嘞，这就开制热",
+        ),
+        "ac_cool": (
+            "好嘞，我给你开制冷",
+            "好，这就帮你切制冷",
+            "行，我把制冷打开",
+            "等下，我给你调到制冷",
+            "好嘞，这就开制冷",
+        ),
+        "ac_temp_up": (
+            "好，我把温度调高点",
+            "好嘞，这就调高一点",
+            "行，我帮你调暖和点",
+            "等下，我把空调调高点",
+            "好嘞，我给你调高温度",
+        ),
+        "ac_temp_down": (
+            "好，我把温度调低点",
+            "好嘞，这就调低一点",
+            "行，我帮你调凉快点",
+            "等下，我把空调调低点",
+            "好嘞，我给你调低温度",
+        ),
+        "ac_wind_swing": (
+            "好，我帮你调下风",
+            "好嘞，这就给你调风速",
+            "等下，我调一下风向",
+            "行，我帮你把风调一下",
+            "稍等，我调下空调风",
+        ),
+        "ac_adjust": (
+            "等一等，我看下空调哈",
             "好，我帮你调下空调",
             "行，我这就看下空调",
-            "好嘞，我给你调下空调",
-            "稍等，我检查下空调",
+            "好嘞，我给你把空调弄好",
+            "稍等，我帮你看下空调",
         ),
         "home_act": (
             "好，我这就帮你调",
-            "等一下，我给你安排上",
             "好嘞，我马上去调",
-            "行，我这就帮你操作下",
-            "稍等，我来调一下",
+            "行，这就给你调好",
+            "稍等，我帮你调一下",
+            "等下，我给你弄好",
         ),
         "home_query": (
-            "等一下，我看下屋里",
-            "我帮你看一眼屋里",
-            "等下，我看看屋里情况",
-            "我看看现在屋里咋样",
-            "稍等，我帮你看下屋里",
+            "稍等，我帮你看一下",
+            "等一等，我看一下哈",
+            "等下，我帮你看看",
+            "稍等哈，我帮你查查",
+            "我帮你看一眼哈",
         ),
         "cal_read": (
-            "我翻一下日历",
+            "稍等，我帮你看下日历",
             "等一下，我看看日程",
-            "等下，我查下日程安排",
-            "我看一眼你日历",
-            "等我核对下日程",
+            "等下，我翻一下日历",
+            "我帮你查下日程哈",
+            "等一等，我看下日历哈",
         ),
         "cal_write": (
-            "好，我帮你更新下日程",
-            "等一下，我更新下日历",
-            "行，我帮你整理下日程",
-            "稍等，我把日历更新一下",
-            "好嘞，我这就去更新日程",
+            "好，我帮你改下日历",
+            "稍等，我帮你调下日程",
+            "等一下，我把日历弄好",
+            "好嘞，这就帮你改好日程",
+            "行，我帮你把日程弄好",
         ),
         "weather": (
-            "等一下，我查查天气",
+            "等一等，我查下天气哈",
+            "等一下，我帮你查查天气",
+            "稍等，我看一下天气",
             "我帮你看一眼天气",
-            "稍等，我查一下天气",
-            "等下，我帮你查下天气",
-            "我帮你看看天气情况",
+            "等下，我查一下天气",
         ),
         "search": (
             "等下，我帮你查查哈",
-            "稍等哈，我查查相关资料",
-            "等一下，我帮你查查看",
-            "我查查相关信息",
             "稍等，我帮你查一下",
-            "嗯，我查查看啊",
+            "等一等，我查查看",
+            "稍等哈，我查查",
+            "嗯，我帮你查查看啊",
+            "等下，我查查看哈",
         ),
         "mem_recall": (
             "嗯，让我想想",
             "等一下，我想想啊",
-            "让我想一下",
-            "嗯，我回忆一下",
-            "等我回想一下",
+            "让我想一下哈",
+            "稍等，我想想看",
+            "等一等，我想一下哈",
         ),
         "mem_save": (
             "好嘞，我记下来",
@@ -580,18 +658,18 @@ class HAManager:
             "嗯，我这就记下来",
         ),
         "setup": (
-            "好，我给你设一下",
-            "等下，我帮你设一下",
-            "行，我这就给你设",
-            "稍等，我帮你定好",
-            "好嘞，我这就帮你安排上",
+            "好，我帮你设好",
+            "等一下，我给你定一下",
+            "稍等哈，我帮你弄好",
+            "好嘞，这就帮你定好",
+            "行，我这就帮你弄好",
         ),
         "general": (
-            "等一下，我看看",
-            "等我一下，我看看啊",
-            "等下，我看一眼",
-            "稍等，我确认一下",
-            "等一下，我核对下",
+            "稍等，我帮你看一下",
+            "等一等，我看一下哈",
+            "等下，我看看啊",
+            "稍等哈，我看一眼",
+            "等我一下，我看看",
         ),
     }
     THINKING_FILLER_PHRASES: tuple[str, ...] = tuple(
@@ -601,35 +679,35 @@ class HAManager:
     _last_filler_phrase: str = ""
     _recent_filler_phrases: list[str] = []
 
-    # Adjacency-pair wakeup reply pools partitioned by trigger speech-act (0ms cache-first, 2-turn anti-repeat shuffle).
+    # Adjacency-pair companion wakeup reply pools partitioned by trigger speech-act (0ms cache-first, 2-turn anti-repeat).
     WAKEUP_ACT_POOLS: dict[str, tuple[str, ...]] = {
         "presence": (
-            "我在呢",
+            "在呢",
+            "我在呢，你说",
             "嗯，我在",
-            "在呢，你说",
-            "嗯，我在呢",
+            "哎，在呢",
             "在呀，你说",
         ),
         "greeting": (
-            "嗨，我在呢",
-            "嗯，我在，你说",
+            "哎，我在呢",
+            "你好呀，怎么啦？",
             "在呢，怎么啦？",
-            "你好呀，你说",
-            "嗯，我在",
+            "嗯，我在，你说",
+            "哎，在呢，你说",
         ),
         "summon": (
             "来啦，你说",
-            "嗯，来啦",
-            "我在听，你说",
-            "好嘞，你说",
-            "来啦，怎么啦？",
+            "哎，来啦",
+            "来啦来啦，怎么啦？",
+            "好嘞，来啦",
+            "嗯，来啦，你说",
         ),
         "call": (
-            "嗯？",
+            "哎，怎么啦？",
             "嗯，你说",
+            "在呢，怎么啦？",
+            "哎，在呢",
             "怎么啦？",
-            "我在听",
-            "在呢",
         ),
     }
     WAKEUP_ACK_PHRASES: tuple[str, ...] = tuple(
@@ -698,6 +776,8 @@ class HAManager:
         clean_cat = (category or "").strip().lower()
         cat_aliases = {
             "home": "home_query",
+            "home_light": "light_adjust",
+            "home_ac": "ac_adjust",
             "calendar": "cal_read",
             "memory": "mem_recall",
         }
@@ -718,9 +798,9 @@ class HAManager:
         if any(k in n for n in names for k in ("dispatch_hub_task", "cron", "schedule", "automation", "scene", "setup")):
             return "setup"
         if any("light__hasslightset" in n for n in names):
-            return "home_light"
+            return "light_adjust"
         if any("climate__hassclimate" in n for n in names):
-            return "home_ac"
+            return "ac_adjust"
         if any(
             n in (
                 "speaker_control",

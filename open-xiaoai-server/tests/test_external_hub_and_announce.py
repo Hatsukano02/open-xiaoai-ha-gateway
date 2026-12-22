@@ -337,9 +337,19 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         p_h, _ = HAManager._pick_cached_filler(["homeassistant__GetLiveContext"], cache, "spk")
         self.assertIn(p_h, HAManager.THINKING_FILLER_POOLS["home_query"])
         p_l, _ = HAManager._pick_cached_filler(["light__HassLightSet"], cache, "spk")
-        self.assertIn(p_l, HAManager.THINKING_FILLER_POOLS["home_light"])
+        self.assertIn(p_l, HAManager.THINKING_FILLER_POOLS["light_adjust"])
+        p_l_alias, _ = HAManager._pick_cached_filler([], cache, "spk", category="home_light")
+        self.assertIn(p_l_alias, HAManager.THINKING_FILLER_POOLS["light_adjust"])
         p_ac, _ = HAManager._pick_cached_filler(["climate__HassClimateSetTemperature"], cache, "spk")
-        self.assertIn(p_ac, HAManager.THINKING_FILLER_POOLS["home_ac"])
+        self.assertIn(p_ac, HAManager.THINKING_FILLER_POOLS["ac_adjust"])
+        p_ac_alias, _ = HAManager._pick_cached_filler([], cache, "spk", category="home_ac")
+        self.assertIn(p_ac_alias, HAManager.THINKING_FILLER_POOLS["ac_adjust"])
+        for sub_cat in (
+            "light_on", "light_off", "light_dim", "light_color", "light_adjust",
+            "ac_on", "ac_off", "ac_heat", "ac_cool", "ac_temp_up", "ac_temp_down", "ac_wind_swing", "ac_adjust",
+        ):
+            p_sub, _ = HAManager._pick_cached_filler([], cache, "spk", category=sub_cat)
+            self.assertIn(p_sub, HAManager.THINKING_FILLER_POOLS[sub_cat])
         p_act, _ = HAManager._pick_cached_filler(["intent__HassTurnOff"], cache, "spk")
         self.assertIn(p_act, HAManager.THINKING_FILLER_POOLS["home_act"])
         p_setup, _ = HAManager._pick_cached_filler(["dispatch_hub_task"], cache, "spk")
@@ -351,11 +361,16 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])
         self.assertNotIn("等下哈", HAManager.THINKING_FILLER_PHRASES)
         self.assertNotIn("我看下天气预报", HAManager.THINKING_FILLER_PHRASES)
-        # Guard against verb anomalies, ticket-jargon, or out-of-place phrasing
-        for banned in ("翻下天气", "翻下安排", "上网翻一下", "琢磨一下", "处理下", "配一下", "配好", "存进备忘", "理一下头绪", "瞄一眼"):
+        # Guard against verb anomalies, ticket-jargon, servile tone, or stiff phrasing
+        all_cached_speech = (*HAManager.THINKING_FILLER_PHRASES, *HAManager.WAKEUP_ACK_PHRASES)
+        for banned in (
+            "翻下天气", "翻下安排", "上网翻一下", "琢磨一下", "处理下", "配一下", "配好",
+            "存进备忘", "理一下头绪", "瞄一眼", "看屋里", "看下屋里", "看一眼屋里", "看看屋里",
+            "操作下", "光色", "明暗", "核对", "退下", "检查下空调", "安排上",
+        ):
             self.assertFalse(
-                any(banned in p for p in HAManager.THINKING_FILLER_PHRASES),
-                f"Banned awkward phrase fragment {banned!r} found in THINKING_FILLER_PHRASES",
+                any(banned in p for p in all_cached_speech),
+                f"Banned awkward phrase fragment {banned!r} found in cached speech pools",
             )
 
         # Verify zero repeats within 2 consecutive turns across 18 picks in same category
