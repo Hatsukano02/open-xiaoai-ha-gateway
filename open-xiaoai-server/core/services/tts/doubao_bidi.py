@@ -53,14 +53,16 @@ _BARGE_SENTINEL = object()
 def filler_breathing_gap_bytes(sample_rate: int = 24000) -> int:
     """Return even int16-mono zero-PCM byte length for the post-filler breathing pause.
 
-    Prevents 0ms acoustic phrase collision between a pre-cached filler chunk and the
-    first live Doubao TTS PCM frame (default 380ms -> 18,240 bytes @ 24kHz mono int16).
+    Guarantees a clear inter-layer acoustic pause between Layer-1 (cached request-ack
+    filler) and Layer-2 (live state-confirmation reply) without adding latency when the
+    cloud reply already arrives later than filler + gap (default 1150ms -> 55,200 bytes
+    @ 24kHz mono int16).
     """
     try:
-        raw_ms = float(os.environ.get("FILLER_BREATHING_GAP_MS", "380") or "380")
+        raw_ms = float(os.environ.get("FILLER_BREATHING_GAP_MS", "1150") or "1150")
     except (TypeError, ValueError):
-        raw_ms = 380.0
-    gap_ms = max(0.0, min(1000.0, raw_ms))
+        raw_ms = 1150.0
+    gap_ms = max(0.0, min(2500.0, raw_ms))
     samples = int(round(max(1, int(sample_rate)) * gap_ms / 1000.0))
     return samples * 2
 

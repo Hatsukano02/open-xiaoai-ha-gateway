@@ -504,108 +504,121 @@ class HAManager:
             return reply, True
         return None
 
+    # Action-execution filler categories (Layer-1 Request-Ack: immediate affirmative commitment,
+    # NEVER waiting phrasing like "等下/稍等/等一等").
+    ACT_FILLER_CATEGORIES: frozenset[str] = frozenset({
+        "light_on", "light_off", "light_dim", "light_color", "light_adjust",
+        "ac_on", "ac_off", "ac_heat", "ac_cool", "ac_temp_up", "ac_temp_down",
+        "ac_wind_swing", "ac_adjust", "home_act", "cal_write", "mem_save", "setup",
+    })
+    # Pure Layer-1 Request-Ack prefixes ONLY (must be followed by punctuation/space).
+    # Strictly EXCLUDES Layer-2 completion markers ("好了/好啦/OK了/搞定/行了/调好了/开好了")!
+    _LAYER1_ACK_PREFIX_RE = re.compile(
+        r"^(好嘞|好的|好呀|好啊|好哦|好|行呀|行啊|行|嗯呐|嗯嗯|嗯|收到|没问题|ok|OK|Ok)[，,、！!\s]+"
+    )
+
     # Natural, equal-companion spoken filler pools partitioned by fine-grained Scheme B+ action/query intent
     # (JEV type-safe query_target / act_target -> pool -> 2-turn anti-repeat shuffle).
-    # 5-6 distinct phrases per pool: warm everyday Mandarin, zero servile/assistant tone, zero "看屋里",
-    # zero ticket-jargon ("操作下/核对/确认/配好") or written-style words ("光色/明暗/相关资料").
+    # - 17 Action pools (Layer-1 Request-Ack): 0 waiting words ("等/稍等"), crisp affirmative commitment.
+    # - 6 Query/General pools: natural lookup/thinking pacing.
     THINKING_FILLER_POOLS: dict[str, tuple[str, ...]] = {
         "light_on": (
             "好嘞，这就给你开灯",
             "好，我帮你把灯打开",
             "行，我这就去开灯",
-            "等下，我把灯打开",
-            "好嘞，我给你开灯",
+            "没问题，把灯打开",
+            "OK，这就给你开灯",
         ),
         "light_off": (
             "好嘞，这就给你关灯",
             "好，我帮你把灯关上",
             "行，我这就去关灯",
-            "等下，我把灯关了",
-            "好嘞，我给你关灯",
+            "没问题，把灯关了",
+            "这就帮你把灯关上",
         ),
         "light_dim": (
             "好，我帮你调下亮度",
             "好嘞，这就帮你调亮度",
-            "等下，我把灯光调一下",
             "行，这就给你调亮度",
-            "稍等，我调一下亮度",
+            "没问题，我把亮度调一下",
+            "这就给你调下灯光亮度",
         ),
         "light_color": (
             "好，我帮你调下色温",
-            "好嘞，我帮你换下灯光模式",
-            "行，我给你调下灯光模式",
-            "等下，我给你调下灯光",
-            "稍等，我帮你把灯光调一下",
+            "好嘞，这就给你调色温",
+            "行，我帮你换下灯光模式",
+            "没问题，把灯光调一下",
+            "OK，这就给你调下灯光",
         ),
         "light_adjust": (
             "好嘞，我帮你调下灯",
-            "等一等，我看下灯光哈",
             "行，我这就去调灯",
             "好，我给你把灯弄好",
-            "稍等，我帮你看下灯",
+            "没问题，这就帮你调灯",
+            "这就去给你调下灯",
         ),
         "ac_on": (
             "好嘞，这就给你开空调",
             "好，我帮你把空调打开",
             "行，我这就去开空调",
-            "等下，我把空调打开",
-            "好嘞，我给你开空调",
+            "没问题，把空调打开",
+            "OK，这就给你开空调",
         ),
         "ac_off": (
             "好嘞，这就给你关空调",
             "好，我帮你把空调关了",
             "行，我这就去关空调",
-            "等下，我把空调关上",
-            "好嘞，我给你关空调",
+            "没问题，把空调关上",
+            "这就帮你把空调关了",
         ),
         "ac_heat": (
             "好嘞，我给你开制热",
             "好，这就帮你切制热",
             "行，我把制热打开",
-            "等下，我给你调到制热",
-            "好嘞，这就开制热",
+            "没问题，给你调到制热",
+            "这就给你把制热打开",
         ),
         "ac_cool": (
             "好嘞，我给你开制冷",
             "好，这就帮你切制冷",
             "行，我把制冷打开",
-            "等下，我给你调到制冷",
-            "好嘞，这就开制冷",
+            "没问题，给你调到制冷",
+            "这就给你把制冷打开",
         ),
         "ac_temp_up": (
             "好，我把温度调高点",
             "好嘞，这就调高一点",
             "行，我帮你调暖和点",
-            "等下，我把空调调高点",
-            "好嘞，我给你调高温度",
+            "没问题，把空调调高点",
+            "OK，给你调高点温度",
         ),
         "ac_temp_down": (
             "好，我把温度调低点",
             "好嘞，这就调低一点",
             "行，我帮你调凉快点",
-            "等下，我把空调调低点",
-            "好嘞，我给你调低温度",
+            "没问题，把空调调低点",
+            "OK，给你调低点温度",
         ),
         "ac_wind_swing": (
             "好，我帮你调下风",
             "好嘞，这就给你调风速",
-            "等下，我调一下风向",
             "行，我帮你把风调一下",
-            "稍等，我调下空调风",
+            "没问题，调一下空调风",
+            "这就给你调下风向",
         ),
         "ac_adjust": (
-            "等一等，我看下空调哈",
             "好，我帮你调下空调",
-            "行，我这就看下空调",
             "好嘞，我给你把空调弄好",
-            "稍等，我帮你看下空调",
+            "行，我这就去调空调",
+            "没问题，帮你调下空调",
+            "OK，这就给你调空调",
         ),
         "home_act": (
             "好，我这就帮你调",
             "好嘞，我马上去调",
             "行，这就给你调好",
-            "稍等，我帮你调一下",
-            "等下，我给你弄好",
+            "没问题，马上给你弄好",
+            "OK，这就帮你调一下",
         ),
         "home_query": (
             "稍等，我帮你看一下",
@@ -623,10 +636,10 @@ class HAManager:
         ),
         "cal_write": (
             "好，我帮你改下日历",
-            "稍等，我帮你调下日程",
-            "等一下，我把日历弄好",
             "好嘞，这就帮你改好日程",
             "行，我帮你把日程弄好",
+            "没问题，这就给你改日程",
+            "OK，帮你把日历改一下",
         ),
         "weather": (
             "等一等，我查下天气哈",
@@ -655,14 +668,14 @@ class HAManager:
             "嗯，我帮你记上",
             "行，我记一下啊",
             "好，我帮你记着",
-            "嗯，我这就记下来",
+            "没问题，这就记下来",
         ),
         "setup": (
             "好，我帮你设好",
-            "等一下，我给你定一下",
-            "稍等哈，我帮你弄好",
             "好嘞，这就帮你定好",
             "行，我这就帮你弄好",
+            "没问题，帮你定一下",
+            "OK，这就给你设好",
         ),
         "general": (
             "稍等，我帮你看一下",
@@ -868,6 +881,47 @@ class HAManager:
         return phrase, cached_map[phrase]
 
     @classmethod
+    def strip_redundant_ack_prefix(
+        cls,
+        first_clause: str,
+        filler_category: str,
+        filler_text: str = "",
+    ) -> str:
+        """Strip a redundant Layer-1 request-ack prefix when a cached filler was just spoken.
+
+        Preserves two crisp pragmatic layers:
+          - Layer 1 (Cached filler): Request-Ack ("好，我帮你把灯打开" / "行，这就去调空调")
+          - Layer 2 (Formal reply): State-Confirmation ("工作灯开回来了。" / "好啦，调到25度了。" / "OK了，...")
+        Therefore:
+          - Pure Layer-1 prefixes ("好，/好的，/好嘞，/行，/嗯，/收到，/没问题，/OK，") are stripped
+            after an action filler so the speaker never acknowledges the same request twice.
+          - Layer-2 completion markers ("好了，/好啦，/OK了，/搞定，/行了，/开好了，/调好了，")
+            and failure reports are ALWAYS preserved untouched.
+          - For non-action (query/general) fillers, only strip when the reply opens with the
+            exact same root word as the filler (e.g. "嗯，让我想想" -> "嗯，我记得...").
+        """
+        raw = (first_clause or "").strip()
+        if not raw or not filler_category:
+            return first_clause
+        m = cls._LAYER1_ACK_PREFIX_RE.match(raw)
+        if not m:
+            return first_clause
+        head = m.group(1)
+        remainder = raw[m.end() :].lstrip()
+        # Require at least 2 alphanumeric/CJK chars left so short confirmations ("好的。") are never gutted
+        effective_chars = re.sub(r"[\W_]+", "", remainder)
+        if len(effective_chars) < 2:
+            return first_clause
+        if filler_category in cls.ACT_FILLER_CATEGORIES:
+            return remainder
+        # Non-action filler: only deduplicate exact same-root head (e.g. filler "嗯，..." + reply "嗯，...")
+        ft = (filler_text or "").strip()
+        fm = cls._LAYER1_ACK_PREFIX_RE.match(ft)
+        if fm and fm.group(1).lower()[:1] == head.lower()[:1]:
+            return remainder
+        return first_clause
+
+    @classmethod
     async def prewarm_filler_cache(cls) -> int:
         """Silently pre-synthesize thinking fillers into disk 24kHz PCM cache at startup."""
         from core.services.tts.doubao_bidi import (
@@ -938,6 +992,26 @@ class HAManager:
             "0", "false", "no", "off"
         )
         filler_task: Optional[asyncio.Task] = None
+        pushed_filler: list[tuple[str, str]] = []
+        first_clause_seen = [False]
+
+        def _wrapped_on_sentence(chunk: Any) -> None:
+            if on_sentence is None:
+                return
+            if isinstance(chunk, str):
+                cleaned = chunk.strip()
+                if cleaned and not first_clause_seen[0]:
+                    first_clause_seen[0] = True
+                    if pushed_filler:
+                        f_cat, f_phrase = pushed_filler[-1]
+                        deduped = cls.strip_redundant_ack_prefix(cleaned, f_cat, f_phrase)
+                        if deduped != cleaned:
+                            logger.info(
+                                f"[TTS-Bidi] Deduped Layer-1 ack after filler ({f_cat}): "
+                                f"{cleaned[:32]!r} -> {deduped[:32]!r}"
+                            )
+                            chunk = deduped
+            on_sentence(chunk)
 
         def _on_tool_start(tool_names: list[str]) -> None:
             nonlocal filler_task
@@ -945,6 +1019,7 @@ class HAManager:
                 return
             cache = cls._get_tts_cache()
             _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
+            resolved_cat = cls._resolve_filler_category(tool_names)
             picked = cls._pick_cached_filler(tool_names, cache, speaker_id)
 
             # In streaming mode, push the pre-cached 24kHz PCM directly onto the SAME
@@ -953,6 +1028,7 @@ class HAManager:
             if on_sentence is not None:
                 if picked:
                     phrase, pcm = picked
+                    pushed_filler.append((resolved_cat, phrase))
                     try:
                         on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
                     except Exception:
@@ -968,7 +1044,7 @@ class HAManager:
 
             if filler_task is not None:
                 return
-            cat = cls._resolve_filler_category(tool_names)
+            cat = resolved_cat
             phrase = random.choice(cls.THINKING_FILLER_POOLS.get(cat) or cls.THINKING_FILLER_PHRASES)
 
             async def _play_filler() -> None:
@@ -983,7 +1059,7 @@ class HAManager:
             text,
             session_key=cls._session_key or "default",
             on_tool_start=_on_tool_start if filler_enabled else None,
-            on_sentence=on_sentence,
+            on_sentence=_wrapped_on_sentence if on_sentence is not None else None,
         )
         if filler_task is not None and not filler_task.done():
             try:
@@ -1009,15 +1085,37 @@ class HAManager:
         filler_enabled = os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() not in (
             "0", "false", "no", "off"
         )
+        pushed_filler: list[tuple[str, str]] = []
+        first_clause_seen = [False]
+
+        def _wrapped_on_sentence(chunk: Any) -> None:
+            if on_sentence is None:
+                return
+            if isinstance(chunk, str):
+                cleaned = chunk.strip()
+                if cleaned and not first_clause_seen[0]:
+                    first_clause_seen[0] = True
+                    if pushed_filler:
+                        f_cat, f_phrase = pushed_filler[-1]
+                        deduped = cls.strip_redundant_ack_prefix(cleaned, f_cat, f_phrase)
+                        if deduped != cleaned:
+                            logger.info(
+                                f"[TTS-Bidi] Deduped Layer-1 ack after filler ({f_cat}): "
+                                f"{cleaned[:32]!r} -> {deduped[:32]!r}"
+                            )
+                            chunk = deduped
+            on_sentence(chunk)
 
         def _on_tool_start(tool_names: list[str], category: str = "") -> None:
             if not filler_enabled or on_sentence is None:
                 return
             cache = cls._get_tts_cache()
             _, speaker_id, _, _, _ = cls._resolve_tts_runtime_params()
+            resolved_cat = cls._resolve_filler_category(tool_names, category=category)
             picked = cls._pick_cached_filler(tool_names, cache, speaker_id, category=category)
             if picked:
                 phrase, pcm = picked
+                pushed_filler.append((resolved_cat, phrase))
                 try:
                     on_sentence(CachedPcmChunk(text=phrase, pcm=pcm))
                 except Exception:
@@ -1032,7 +1130,7 @@ class HAManager:
             text,
             session_key=cls._session_key or "default",
             on_tool_start=_on_tool_start if filler_enabled else None,
-            on_sentence=on_sentence,
+            on_sentence=_wrapped_on_sentence if on_sentence is not None else None,
             on_mood=on_mood,
             upstream_ms=upstream_ms,
         )

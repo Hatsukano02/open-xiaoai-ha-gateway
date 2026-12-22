@@ -361,6 +361,16 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("让我想一下", HAManager.THINKING_FILLER_POOLS["general"])
         self.assertNotIn("等下哈", HAManager.THINKING_FILLER_PHRASES)
         self.assertNotIn("我看下天气预报", HAManager.THINKING_FILLER_PHRASES)
+        # Guard against waiting words ("等/稍等") or lookup phrasing inside the 17 action pools
+        self.assertEqual(len(HAManager.ACT_FILLER_CATEGORIES), 17)
+        for act_cat in HAManager.ACT_FILLER_CATEGORIES:
+            pool = HAManager.THINKING_FILLER_POOLS[act_cat]
+            self.assertEqual(len(pool), len(set(pool)), f"duplicate phrase in {act_cat}")
+            for p in pool:
+                self.assertNotIn("等", p, f"Action pool {act_cat} must never make user wait: {p!r}")
+                self.assertNotIn("看下灯光", p)
+                self.assertNotIn("看下空调", p)
+
         # Guard against verb anomalies, ticket-jargon, servile tone, or stiff phrasing
         all_cached_speech = (*HAManager.THINKING_FILLER_PHRASES, *HAManager.WAKEUP_ACK_PHRASES)
         for banned in (
@@ -373,6 +383,54 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
                 f"Banned awkward phrase fragment {banned!r} found in cached speech pools",
             )
 
+        # Verify Layer-1 vs Layer-2 deterministic ack deduplication
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("好，工作灯开回来了。", "light_on", "好，我帮你把灯打开"),
+            "工作灯开回来了。",
+        )
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("好嘞，卧室工作灯已关。", "light_off", "行，我这就去关灯"),
+            "卧室工作灯已关。",
+        )
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("行，已经帮你把床头灯关掉了。", "light_off", "没问题，把灯关了"),
+            "已经帮你把床头灯关掉了。",
+        )
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("OK，卧室空调调到25度了。", "ac_temp_down", "好，我把温度调低点"),
+            "卧室空调调到25度了。",
+        )
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("好，关了。", "light_off", "好嘞，这就给你关灯"),
+            "关了。",
+        )
+        # Layer-2 completion markers MUST be preserved untouched
+        for keep in (
+            "好了，空调调到25度了。",
+            "好啦，工作灯调到最暖的2700K了。",
+            "OK了，空调调好了，已经调到25度。",
+            "搞定，工作灯开回来了。",
+            "行了，定在明天八点十分。",
+            "开好了，制热28度。",
+            "工作灯调到最暖的2700K了。",
+            "卧室空调这会儿离线了，没调成功。",
+            "好的。",
+            "好暖和呀，这下舒服了。",
+        ):
+            self.assertEqual(
+                HAManager.strip_redundant_ack_prefix(keep, "ac_adjust", "好，我帮你调下空调"),
+                keep,
+            )
+        # Non-action (query) filler: only strip exact same-root opener
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("嗯，我记得蓝湖柏每周三浇水。", "mem_recall", "嗯，让我想想"),
+            "我记得蓝湖柏每周三浇水。",
+        )
+        self.assertEqual(
+            HAManager.strip_redundant_ack_prefix("嗯，这个问题挺有意思的。", "search", "稍等，我帮你查查"),
+            "嗯，这个问题挺有意思的。",
+        )
+
         # Verify zero repeats within 2 consecutive turns across 18 picks in same category
         HAManager._filler_bags.clear()
         HAManager._last_filler_phrase = ""
@@ -383,6 +441,47 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
             self.assertNotEqual(drawn[i], drawn[i - 1])
             if i >= 2:
                 self.assertNotEqual(drawn[i], drawn[i - 2])
+
+    async def test_process_via_external_hub_dedups_ack_only_when_filler_was_pushed(self):
+        from core.ha import HAManager
+        from core.services.tts.doubao_bidi import CachedPcmChunk
+
+        class _FakeCache:
+            def get(self, text, **_kw):
+                return f"pcm:{text}".encode("utf-8")
+
+        # Case 1: Action filler pushed -> first clause drops redundant "好，", Layer-2 tail stays intact
+        emitted_with_filler: list = []
+
+        async def _fake_stream_with_filler(text, *, session_key="default", on_tool_start=None, on_sentence=None, **_kw):
+            if on_tool_start:
+                on_tool_start(["intent__HassTurnOn"], "light_on")
+            if on_sentence:
+                on_sentence("好，工作灯开回来了。")
+                on_sentence("好，剩下的也弄完了。")  # 2nd clause never touched
+            return "好，工作灯开回来了。"
+
+        with patch.object(HAManager, "_get_tts_cache", return_value=_FakeCache()), \
+             patch.object(HAManager, "_resolve_tts_runtime_params", return_value=("k", "spk", 1.0, 1.0, None)), \
+             patch.object(ExternalHubClient, "chat_stream", side_effect=_fake_stream_with_filler):
+            await HAManager._process_via_external_hub("打开灯", on_sentence=emitted_with_filler.append)
+
+        self.assertIsInstance(emitted_with_filler[0], CachedPcmChunk)
+        self.assertEqual(emitted_with_filler[1], "工作灯开回来了。")
+        self.assertEqual(emitted_with_filler[2], "好，剩下的也弄完了。")
+
+        # Case 2: No filler pushed -> first clause keeps "好，工作灯开回来了。" untouched
+        emitted_no_filler: list = []
+
+        async def _fake_stream_no_filler(text, *, session_key="default", on_tool_start=None, on_sentence=None, **_kw):
+            if on_sentence:
+                on_sentence("好，工作灯开回来了。")
+            return "好，工作灯开回来了。"
+
+        with patch.object(ExternalHubClient, "chat_stream", side_effect=_fake_stream_no_filler):
+            await HAManager._process_via_external_hub("打开灯", on_sentence=emitted_no_filler.append)
+
+        self.assertEqual(emitted_no_filler, ["好，工作灯开回来了。"])
 
     async def test_proactive_start_conversation_and_barge_in_modes(self):
         from core.ha_conversation import HAAssistConversationController

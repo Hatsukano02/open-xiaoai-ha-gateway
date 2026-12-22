@@ -151,9 +151,9 @@ class TTSAndSpeakerTest(unittest.TestCase):
         ok = asyncio.run(_run())
         self.assertTrue(ok)
         self.assertEqual(first_audio_called[0], 1)
-        # Cached filler PCM pushed first, followed by 380ms (18,240B) acoustic breathing silence,
+        # Cached filler PCM pushed first, followed by 1150ms (55,200B) acoustic breathing silence,
         # then live WS PCM — and ReplyProgress accounts for both filler + breathing gap bytes!
-        expected_gap = 18240
+        expected_gap = 55200
         self.assertEqual(pushed[0], b"\x11\x22" * 100)
         gap_pcm = b"".join(pushed[1:-1])
         self.assertEqual(len(gap_pcm), expected_gap)
