@@ -946,9 +946,14 @@ class HAManager:
         ):
             return 0
         cache = cls._get_tts_cache()
-        phrases_to_warm: list[str] = list(
-            dict.fromkeys((*cls.THINKING_FILLER_PHRASES, *cls.WAKEUP_ACK_PHRASES))
+        # In external_hub mode, Track 0 4B generates live contextual DynamicBridgeChunks on demand;
+        # startup prewarm only needs 0ms wakeup & exit ack pools (retiring 100+ static filler warmups).
+        base_phrases = (
+            cls.WAKEUP_ACK_PHRASES
+            if cls._l2_mode == "external_hub"
+            else (*cls.THINKING_FILLER_PHRASES, *cls.WAKEUP_ACK_PHRASES)
         )
+        phrases_to_warm: list[str] = list(dict.fromkeys(base_phrases))
         try:
             from core.utils.config_loader import load_config_module
 
