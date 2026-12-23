@@ -75,6 +75,82 @@ class CachedPcmChunk:
     pcm: bytes
 
 
+@dataclass(frozen=True)
+class DynamicBridgeChunk:
+    """Short contextual Layer-1 bridge generated live by Track 0 4B.
+
+    Synthesized via Doubao TTS 3.0 HTTP `/streaming` (1-shot flush, ~220-260ms TTFA,
+    zero WS close-wait buffering) using the EXACT current-turn prosody (`speed`,
+    `volume`, `instructions`), played inline onto the active `PcmStreamPlayer`, and
+    followed by `filler_breathing_gap_bytes()` before Layer-2 formal reply audio.
+    """
+
+    text: str
+
+
+async def stream_v3_pcm_chunks(
+    text: str,
+    *,
+    api_key: str,
+    speaker: str,
+    sample_rate: int = 24000,
+    speed: float = 1.0,
+    volume: float = 1.0,
+    instructions: list[str] | None = None,
+    timeout: float = 10.0,
+):
+    """Yield raw 24kHz mono int16 PCM chunks live from Doubao TTS 3.0 HTTP `/streaming` (0 WS buffering)."""
+    cleaned = (text or "").strip()
+    if not cleaned or not api_key or not is_doubao_v3_voice(speaker):
+        return
+    url = f"{TTS3_HTTP_URL_PREFIX}/{speaker}/streaming"
+    voice_settings: dict[str, Any] = {
+        "speed": max(0.5, min(2.0, float(speed))),
+        "volume": max(0.2, min(2.0, float(volume))),
+        "pitch": 0,
+    }
+    clean_ins = [s.strip() for s in (instructions or []) if s and s.strip()]
+    if clean_ins:
+        voice_settings["instructions"] = clean_ins
+    payload = {
+        "model_id": "doubao-seed-tts-3.0",
+        "text": cleaned,
+        "output_format": {"format": "pcm", "sample_rate": int(sample_rate)},
+        "voice_settings": voice_settings,
+        "enable_inline_tag": True,
+        "text_normalization": True,
+        "fidelity_boost": False,
+    }
+    try:
+        http = await DoubaoBidiSession._get_http_session()
+        async with http.post(
+            url,
+            json=payload,
+            headers={"X-Api-Key": api_key, "Content-Type": "application/json"},
+            timeout=aiohttp.ClientTimeout(total=timeout),
+        ) as resp:
+            if resp.status != 200:
+                logger.warning(f"[TTS-Bridge] HTTP {resp.status} for {cleaned!r}")
+                return
+            async for raw_line in resp.content:
+                line = raw_line.decode("utf-8", errors="ignore").strip()
+                if not line:
+                    continue
+                if line.startswith("data:"):
+                    line = line[5:].strip()
+                try:
+                    ev = json.loads(line)
+                except Exception:
+                    continue
+                b64 = ev.get("audio") or ev.get("data") or ""
+                if b64:
+                    pcm = base64.b64decode(b64)
+                    if pcm:
+                        yield pcm
+    except Exception as exc:
+        logger.warning(f"[TTS-Bridge] Stream failed for {cleaned!r}: {type(exc).__name__}: {exc}")
+
+
 async def synthesize_v3_pcm_bytes(
     text: str,
     *,
@@ -409,7 +485,66 @@ class DoubaoBidiSession:
                 except Exception:
                     pass
 
-        # Phase 1: Play any leading CachedPcmChunk fillers BEFORE touching the WS so
+        async def _push_dynamic_bridge(chunk: DynamicBridgeChunk) -> None:
+            nonlocal played_cached_filler
+            clean = (chunk.text or "").strip()
+            if not clean or barge_in_event.is_set():
+                return
+            t_br = time.monotonic()
+            ttfa_ms: Optional[int] = None
+            pcm_bytes = 0
+            pushed_bytes = 0
+            step = 4800  # 100ms @ 24kHz int16 mono for live ducking & barge-in responsiveness
+            async for pcm in stream_v3_pcm_chunks(
+                clean,
+                api_key=self.api_key,
+                speaker=self.speaker,
+                sample_rate=self.sample_rate,
+                speed=self.speed,
+                volume=self.volume,
+                instructions=self.instructions,
+            ):
+                if barge_in_event.is_set():
+                    break
+                if ttfa_ms is None:
+                    ttfa_ms = int((time.monotonic() - t_br) * 1000)
+                played_cached_filler = True
+                if self.audio_bytes == 0 and on_first_audio is not None:
+                    try:
+                        on_first_audio()
+                    except Exception:
+                        pass
+                for off in range(0, len(pcm), step):
+                    if barge_in_event.is_set():
+                        break
+                    seg = pcm[off : off + step]
+                    cur_gain = float(gain_provider()) if gain_provider is not None else 1.0
+                    self.audio_bytes += len(seg)
+                    pcm_bytes += len(seg)
+                    pushed_bytes += len(seg)
+                    await player.push(_scale_pcm16(seg, cur_gain))
+            gap_bytes = filler_breathing_gap_bytes(self.sample_rate) if pcm_bytes > 0 else 0
+            if gap_bytes > 0 and not barge_in_event.is_set():
+                rem = gap_bytes
+                while rem > 0 and not barge_in_event.is_set():
+                    n = min(step, rem)
+                    self.audio_bytes += n
+                    pushed_bytes += n
+                    await player.push(b"\x00" * n)
+                    rem -= n
+            if pcm_bytes > 0:
+                logger.info(
+                    f"[TTS-Bidi] 1-shot dynamic bridge in {ttfa_ms or 0}ms "
+                    f"({pcm_bytes}+{gap_bytes} gap bytes, vol={self.volume:.2f}, "
+                    f"speed={self.speed:.2f}, ins={self.instructions}): {clean}"
+                )
+            if on_filler_pushed is not None and pushed_bytes > 0:
+                try:
+                    on_filler_pushed(pushed_bytes)
+                except Exception:
+                    pass
+
+        # Phase 1: Play any leading CachedPcmChunk / DynamicBridgeChunk BEFORE touching the WS so
         # slow cloud waits never age out the WS before the first real text arrives.
         first_text: Optional[str] = None
         while not barge_in_event.is_set():
@@ -423,6 +558,9 @@ class DoubaoBidiSession:
                 break
             if isinstance(item, CachedPcmChunk):
                 await _push_cached_filler(item)
+                continue
+            if isinstance(item, DynamicBridgeChunk):
+                await _push_dynamic_bridge(item)
                 continue
             if isinstance(item, str) and item.strip():
                 first_text = item
@@ -469,6 +607,9 @@ class DoubaoBidiSession:
                         break
                     if isinstance(chunk, CachedPcmChunk):
                         await _push_cached_filler(chunk)
+                        continue
+                    if isinstance(chunk, DynamicBridgeChunk):
+                        await _push_dynamic_bridge(chunk)
                         continue
                     if isinstance(chunk, str) and chunk.strip():
                         if self._ws_audio_bytes == 0:

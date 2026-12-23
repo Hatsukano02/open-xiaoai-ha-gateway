@@ -75,6 +75,7 @@ class ExternalHubClient:
         text: str,
         session_key: str = "default",
         on_tool_start: Any = None,
+        on_bridge: Any = None,
         on_sentence: Any = None,
         on_mood: Any = None,
         upstream_ms: float = 0.0,
@@ -119,7 +120,14 @@ class ExternalHubClient:
                     except Exception:
                         continue
                     etype = ev.get("type")
-                    if etype == "filler" and on_tool_start is not None:
+                    if etype == "bridge" and on_bridge is not None:
+                        b_txt = str(ev.get("text") or "").strip()
+                        if b_txt:
+                            try:
+                                on_bridge(b_txt)
+                            except Exception:
+                                pass
+                    elif etype == "filler" and on_tool_start is not None:
                         tools_val = ev.get("tools") or []
                         cat_val = str(ev.get("category") or "").strip().lower()
                         try:

@@ -483,6 +483,25 @@ class TestExternalHubClient(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(emitted_no_filler, ["好，工作灯开回来了。"])
 
+        # Case 3: Dynamic 4B bridge event -> emits DynamicBridgeChunk & still dedups fallback Layer-1 ack
+        from core.services.tts.doubao_bidi import DynamicBridgeChunk
+
+        emitted_bridge: list = []
+
+        async def _fake_stream_with_bridge(text, *, session_key="default", on_bridge=None, on_sentence=None, **_kw):
+            if on_bridge:
+                on_bridge("好，给你调到24度")
+            if on_sentence:
+                on_sentence("嗯，调到24度了。")
+            return "嗯，调到24度了。"
+
+        with patch.object(ExternalHubClient, "chat_stream", side_effect=_fake_stream_with_bridge):
+            await HAManager._process_via_external_hub("调到24度", on_sentence=emitted_bridge.append)
+
+        self.assertIsInstance(emitted_bridge[0], DynamicBridgeChunk)
+        self.assertEqual(emitted_bridge[0].text, "好，给你调到24度")
+        self.assertEqual(emitted_bridge[1], "调到24度了。")
+
     async def test_proactive_start_conversation_and_barge_in_modes(self):
         from core.ha_conversation import HAAssistConversationController
 

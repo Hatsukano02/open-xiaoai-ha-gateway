@@ -163,6 +163,103 @@ class TTSAndSpeakerTest(unittest.TestCase):
         ws_texts = [m["content"] for m in sent_ws_json if m.get("event") == "text"]
         self.assertEqual(ws_texts, ["正文回复。"])
 
+    def test_bidi_tts_dynamic_bridge_streams_1shot_with_prosody_and_breathing_gap(self) -> None:
+        import asyncio
+        import base64
+        import json
+        import types
+        from unittest import mock
+        import aiohttp
+        from core.services.tts import doubao_bidi as db
+
+        pushed: list[bytes] = []
+        captured_bridge_kwargs: list[dict] = []
+        sent_ws_json: list[dict] = []
+        filler_reported: list[int] = []
+
+        class _FakePlayer:
+            def __init__(self, sample_rate=24000, playback_token=None):
+                pass
+            async def push(self, pcm: bytes):
+                pushed.append(pcm)
+            def close_input(self):
+                pass
+            async def finish(self):
+                pass
+
+        class _FakeWS:
+            closed = False
+            def __init__(self):
+                self._msgs = [
+                    types.SimpleNamespace(
+                        type=aiohttp.WSMsgType.TEXT,
+                        data=json.dumps({"event": "audio", "audio": base64.b64encode(b"\xCC\xDD" * 40).decode()}),
+                    ),
+                    types.SimpleNamespace(type=aiohttp.WSMsgType.TEXT, data=json.dumps({"event": "final"})),
+                ]
+            async def send_json(self, obj):
+                sent_ws_json.append(obj)
+            async def receive(self):
+                return self._msgs.pop(0) if self._msgs else types.SimpleNamespace(type=aiohttp.WSMsgType.CLOSED)
+            async def close(self):
+                self.closed = True
+
+        async def _fake_stream_v3(text, **kw):
+            captured_bridge_kwargs.append({"text": text, **kw})
+            yield b"\x22\x33" * 80
+            yield b"\x44\x55" * 80
+
+        async def _run():
+            sess = db.DoubaoBidiSession(
+                api_key="test-key",
+                speaker="multi_female_tuanzi_v3_uranus_bigtts",
+                sample_rate=24000,
+                speed=0.95,
+                volume=0.88,
+                instructions=["[soft]", "[gentle]"],
+            )
+            sess._ws = _FakeWS()
+            sess._ready_ok = True
+            sess._ready_event.set()
+            sess._connect_task = asyncio.create_task(asyncio.sleep(0))
+
+            q: asyncio.Queue = asyncio.Queue()
+            q.put_nowait(db.DynamicBridgeChunk(text="好，给你调到24度"))
+            q.put_nowait("调到24度了。")
+            q.put_nowait(None)
+
+            barge = asyncio.Event()
+            fake_native = types.SimpleNamespace(PcmStreamPlayer=_FakePlayer)
+            with mock.patch.dict(sys.modules, {"open_xiaoai_server": fake_native}), \
+                 mock.patch.object(db, "stream_v3_pcm_chunks", side_effect=_fake_stream_v3):
+                return await sess.stream_to_player(
+                    q,
+                    playback_token=9,
+                    barge_in_event=barge,
+                    on_filler_pushed=filler_reported.append,
+                )
+
+        ok = asyncio.run(_run())
+        self.assertTrue(ok)
+        # 1) 1-shot bridge stream inherited exact current-turn quiet_night prosody (NEVER 100% loud!)
+        self.assertEqual(len(captured_bridge_kwargs), 1)
+        self.assertEqual(captured_bridge_kwargs[0]["text"], "好，给你调到24度")
+        self.assertAlmostEqual(captured_bridge_kwargs[0]["volume"], 0.88, places=2)
+        self.assertAlmostEqual(captured_bridge_kwargs[0]["speed"], 0.95, places=2)
+        self.assertEqual(captured_bridge_kwargs[0]["instructions"], ["[soft]", "[gentle]"])
+        # 2) Bridge PCM + 1150ms (55,200B) silence gap pushed BEFORE Layer-2 formal WS audio
+        expected_gap = 55200
+        self.assertEqual(pushed[0], b"\x22\x33" * 80)
+        self.assertEqual(pushed[1], b"\x44\x55" * 80)
+        gap_pcm = b"".join(pushed[2:-1])
+        self.assertEqual(len(gap_pcm), expected_gap)
+        self.assertEqual(gap_pcm, b"\x00" * expected_gap)
+        self.assertEqual(pushed[-1], b"\xCC\xDD" * 40)
+        self.assertEqual(filler_reported, [320 + expected_gap])
+        # 3) Main WS ONLY received Layer-2 formal text (zero bridge buffering!)
+        ws_texts = [m["content"] for m in sent_ws_json if m.get("event") == "text"]
+        self.assertEqual(ws_texts, ["调到24度了。"])
+
 
 if __name__ == "__main__":
     unittest.main()

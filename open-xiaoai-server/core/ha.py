@@ -914,9 +914,13 @@ class HAManager:
             return first_clause
         if filler_category in cls.ACT_FILLER_CATEGORIES:
             return remainder
-        # Non-action filler: only deduplicate exact same-root head (e.g. filler "嗯，..." + reply "嗯，...")
+        # Dynamic 4B bridge: if the bridge itself opened with a Layer-1 request-ack
+        # (e.g. "好，给你调到24度" / "行，这就帮你删日程"), treat as action-layer ack and strip
+        # any redundant Layer-1 ack on the formal reply; otherwise only strip exact same-root head.
         ft = (filler_text or "").strip()
         fm = cls._LAYER1_ACK_PREFIX_RE.match(ft)
+        if filler_category == "dynamic_bridge" and fm:
+            return remainder
         if fm and fm.group(1).lower()[:1] == head.lower()[:1]:
             return remainder
         return first_clause
@@ -1078,9 +1082,8 @@ class HAManager:
         upstream_ms: float = 0.0,
     ) -> tuple[Optional[str], bool]:
         """Delegate turn to host-native 3-track hybrid hub (MLX edge + cloud + Hermes)."""
-        import random
         from core.services.external_hub import ExternalHubClient
-        from core.services.tts.doubao_bidi import CachedPcmChunk
+        from core.services.tts.doubao_bidi import CachedPcmChunk, DynamicBridgeChunk
 
         filler_enabled = os.environ.get("THINKING_FILLER_ENABLED", "1").strip().lower() not in (
             "0", "false", "no", "off"
@@ -1106,6 +1109,18 @@ class HAManager:
                             chunk = deduped
             on_sentence(chunk)
 
+        def _on_bridge(bridge_text: str) -> None:
+            if not filler_enabled or on_sentence is None:
+                return
+            clean = (bridge_text or "").strip()
+            if not clean:
+                return
+            pushed_filler.append(("dynamic_bridge", clean))
+            try:
+                on_sentence(DynamicBridgeChunk(text=clean))
+            except Exception:
+                pass
+
         def _on_tool_start(tool_names: list[str], category: str = "") -> None:
             if not filler_enabled or on_sentence is None:
                 return
@@ -1130,6 +1145,7 @@ class HAManager:
             text,
             session_key=cls._session_key or "default",
             on_tool_start=_on_tool_start if filler_enabled else None,
+            on_bridge=_on_bridge if filler_enabled else None,
             on_sentence=_wrapped_on_sentence if on_sentence is not None else None,
             on_mood=on_mood,
             upstream_ms=upstream_ms,

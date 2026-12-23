@@ -1938,7 +1938,11 @@ class HAAssistConversationController:
                         break
                 if barge_in_state["triggered"]:
                     break
-                from core.services.tts.doubao_bidi import CachedPcmChunk, filler_breathing_gap_bytes
+                from core.services.tts.doubao_bidi import (
+                    CachedPcmChunk,
+                    DynamicBridgeChunk,
+                    filler_breathing_gap_bytes,
+                )
 
                 if isinstance(segment, CachedPcmChunk):
                     last_played_text = segment.text
@@ -1954,6 +1958,32 @@ class HAAssistConversationController:
                         )
                     except Exception as exc:
                         logger.warning(f"Cached PCM filler fallback failed: {exc}", module=self.LOG_MODULE)
+                    continue
+                if isinstance(segment, DynamicBridgeChunk):
+                    last_played_text = segment.text
+                    _mark_playback_started()
+                    br_t0 = time.monotonic()
+                    ok_br = await self.backend.play_response_with_tts(
+                        segment.text,
+                        tts_speaker=speaker_voice,
+                        playback_token=self._playback_token,
+                        prosody=prosody,
+                    )
+                    if ok_br:
+                        progress.add_filler_bytes(
+                            int(max(0.1, time.monotonic() - br_t0) * progress.bytes_per_second)
+                        )
+                        gap_bytes = filler_breathing_gap_bytes(24000)
+                        if gap_bytes > 0 and not barge_in_state["triggered"]:
+                            progress.add_filler_bytes(gap_bytes)
+                            try:
+                                await open_xiaoai_server.play_pcm(
+                                    b"\x00" * gap_bytes,
+                                    sample_rate=24000,
+                                    playback_token=self._playback_token,
+                                )
+                            except Exception:
+                                pass
                     continue
                 last_played_text = segment
                 _record_sent_clause(segment)
