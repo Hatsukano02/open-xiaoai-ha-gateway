@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 from aiohttp.test_utils import AioHTTPTestCase
 
+import tests._helpers  # noqa: F401 - ensures project root & dev-host native shim
+
 from core.services.api_server import APIServer, is_in_quiet_hours
 from core.services.external_hub import ExternalHubClient
 

@@ -115,6 +115,23 @@ class HAManager:
 
     # aiohttp session (created lazily on the app event loop)
     _session: Optional[aiohttp.ClientSession] = None
+    _bg_tasks: set[asyncio.Task] = set()
+
+    @classmethod
+    def _spawn_bg(cls, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        cls._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            cls._bg_tasks.discard(t)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+        return task
 
     @classmethod
     def initialize_from_config(cls, enabled: bool | None = None):
@@ -947,7 +964,7 @@ class HAManager:
             return 0
         cache = cls._get_tts_cache()
         # In external_hub mode, Track 0 4B generates live contextual DynamicBridgeChunks on demand;
-        # startup prewarm only needs 0ms wakeup & exit ack pools (retiring 100+ static filler warmups).
+        # startup prewarm only needs 0ms wakeup & exit ack pools (no static bridge/filler pools).
         base_phrases = (
             cls.WAKEUP_ACK_PHRASES
             if cls._l2_mode == "external_hub"
@@ -984,7 +1001,7 @@ class HAManager:
                 warmed += 1
         if warmed:
             logger.info(
-                f"[TTS] Pre-warmed {warmed}/{len(phrases_to_warm)} cached speech phrases (fillers + wakeup acks) into 24kHz PCM cache"
+                f"[TTS] Pre-warmed {warmed}/{len(phrases_to_warm)} cached speech phrases (wakeup acks) into 24kHz PCM cache"
             )
         return warmed
 
@@ -1046,7 +1063,7 @@ class HAManager:
                     # Cache still cold: kick off background prewarm; skip sending tiny filler
                     # into Doubao Bidi WS (which would buffer it for 2-3s until main text).
                     try:
-                        asyncio.create_task(cls.prewarm_filler_cache())
+                        cls._spawn_bg(cls.prewarm_filler_cache())
                     except Exception:
                         pass
                 return
@@ -1142,7 +1159,7 @@ class HAManager:
                     pass
             else:
                 try:
-                    asyncio.create_task(cls.prewarm_filler_cache())
+                    cls._spawn_bg(cls.prewarm_filler_cache())
                 except Exception:
                     pass
 

@@ -20,16 +20,32 @@ class SpeakerManager:
     status: Literal["playing", "paused", "idle"] = "idle"
 
     def __init__(self):
+        self._bg_tasks: set[asyncio.Task] = set()
         set_speaker(self)
+
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+        return task
 
     async def get_playing(self, sync=False):
         """获取播放状态"""
         if sync:
             # 同步远端最新状态
             res = await self.run_shell("mphelper mute_stat")
-            if "1" in res.stdout:
+            if res and "1" in res.stdout:
                 self.status = "playing"
-            elif "2" in res.stdout:
+            elif res and "2" in res.stdout:
                 self.status = "paused"
         return self.status
 
@@ -37,7 +53,7 @@ class SpeakerManager:
         """播放/暂停"""
         command = "mphelper play" if playing else "mphelper pause"
         res = await self.run_shell(command)
-        return '"code": 0' in res.stdout
+        return bool(res and '"code": 0' in res.stdout)
 
     async def play(
         self,
@@ -109,7 +125,7 @@ class SpeakerManager:
             await open_xiaoai_server.play_audio_file(file_path, sample_rate=sample_rate)
             return True
 
-        asyncio.create_task(
+        self._spawn_bg(
             open_xiaoai_server.play_audio_file(file_path, sample_rate=sample_rate)
         )
         return True
@@ -146,7 +162,7 @@ class SpeakerManager:
                 ubus call pnshelper event_notify '{"src":3, "event":8}'
             """
         res = await self.run_shell(command)
-        return '"code": 0' in res.stdout
+        return bool(res and '"code": 0' in res.stdout)
 
     async def ask_xiaoai(self, text: str, silent=False):
         """

@@ -273,6 +273,7 @@ class CalendarManager:
         self.discovery_ttl_seconds = discovery_ttl_seconds
         self._discovery_ts: dict[str, float] = {}
         self._sync_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task] = set()
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -835,7 +836,9 @@ class CalendarManager:
                     except Exception as exc:
                         logger.debug(f"[Calendar] Background SWR refresh error: {exc}")
 
-                asyncio.create_task(_bg_refresh())
+                bg_t = asyncio.create_task(_bg_refresh())
+                self._bg_tasks.add(bg_t)
+                bg_t.add_done_callback(self._bg_tasks.discard)
         now = datetime.now(_LOCAL_TZ)
         raw_start = (start_date or "").strip()
         raw_end = (end_date or "").strip()

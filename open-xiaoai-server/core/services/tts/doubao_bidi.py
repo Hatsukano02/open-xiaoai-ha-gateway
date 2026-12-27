@@ -79,10 +79,10 @@ class CachedPcmChunk:
 class DynamicBridgeChunk:
     """Short contextual Layer-1 bridge generated live by Track 0 4B.
 
-    Synthesized via Doubao TTS 3.0 HTTP `/streaming` (1-shot flush, ~220-260ms TTFA,
-    zero WS close-wait buffering) using the EXACT current-turn prosody (`speed`,
-    `volume`, `instructions`), played inline onto the active `PcmStreamPlayer`, and
-    followed by `filler_breathing_gap_bytes()` before Layer-2 formal reply audio.
+    Synthesized live via Doubao TTS 3.0 HTTP `/streaming` (1-shot flush, zero static cache
+    pool) using the exact current-turn prosody (`speed`, `volume`, `instructions`), played
+    inline onto the active `PcmStreamPlayer`, and followed by `filler_breathing_gap_bytes()`
+    (default 1550ms) before Layer-2 formal reply audio.
     """
 
     text: str
@@ -300,6 +300,9 @@ class DoubaoBidiSession:
                 timeout=8.0,
                 heartbeat=20.0,
             )
+            if self._closed:
+                await ws.close()
+                return
             self._ws = ws
             voice_settings: dict[str, Any] = {
                 "speed": self.speed,
@@ -439,6 +442,8 @@ class DoubaoBidiSession:
             )
             for p in pending:
                 p.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
             if barge_in_event.is_set():
                 return _BARGE_SENTINEL
             return get_task.result()
@@ -605,11 +610,13 @@ class DoubaoBidiSession:
                     if chunk is None:
                         self.eof_seen = True
                         break
-                    if isinstance(chunk, CachedPcmChunk):
-                        await _push_cached_filler(chunk)
-                        continue
-                    if isinstance(chunk, DynamicBridgeChunk):
-                        await _push_dynamic_bridge(chunk)
+                    # Postmortem 010 invariant: once Phase 2 (live WS reply audio via `_receiver()`) is active,
+                    # NEVER push CachedPcmChunk / DynamicBridgeChunk concurrently onto the same `player`,
+                    # otherwise 100ms PCM slices interleave & collide with live spoken reply!
+                    if isinstance(chunk, (CachedPcmChunk, DynamicBridgeChunk)):
+                        logger.info(
+                            f"[TTS-Bidi] Dropped late Phase-2 bridge/filler to prevent audio collision: {chunk.text!r}"
+                        )
                         continue
                     if isinstance(chunk, str) and chunk.strip():
                         if self._ws_audio_bytes == 0:
@@ -640,16 +647,24 @@ class DoubaoBidiSession:
                     )
                     for p in pending:
                         p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
                     if barge_in_event.is_set():
                         break
                     msg = recv_task.result()
                     if msg.type == aiohttp.WSMsgType.TEXT:
-                        data = json.loads(msg.data)
-                        ev = data.get("event")
+                        try:
+                            data = json.loads(msg.data)
+                        except Exception:
+                            continue
+                        ev = data.get("event") if isinstance(data, dict) else None
                         if ev == "audio":
                             b64 = data.get("audio") or data.get("data") or ""
                             if b64:
-                                pcm = base64.b64decode(b64)
+                                try:
+                                    pcm = base64.b64decode(b64)
+                                except Exception:
+                                    continue
                                 if pcm:
                                     if self._ws_audio_bytes == 0:
                                         self.unplayed_chunks.clear()
@@ -706,6 +721,13 @@ class DoubaoBidiSession:
         if self._closed:
             return
         self._closed = True
+        cur_task = asyncio.current_task()
+        if self._connect_task is not None and not self._connect_task.done() and self._connect_task is not cur_task:
+            self._connect_task.cancel()
+            try:
+                await self._connect_task
+            except (asyncio.CancelledError, Exception):
+                pass
         if self._ws is not None and not self._ws.closed:
             try:
                 await self._ws.close()

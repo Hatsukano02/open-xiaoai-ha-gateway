@@ -5,12 +5,28 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import types
 
 from aiohttp import web
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+# On macOS dev hosts where the Linux PyO3 `open_xiaoai_server` wheel isn't built,
+# install a minimal import shim so pure-Python gateway tests (AEC, FloorController,
+# SmartTurn, TTS Bidi, APIServer, ExternalHubClient, CalDAV) remain 100% runnable locally.
+try:
+    import open_xiaoai_server  # type: ignore[import-not-found]  # noqa: F401
+except ModuleNotFoundError:
+    _stub = types.ModuleType("open_xiaoai_server")
+    _stub.PcmStreamPlayer = None
+    _stub.begin_playback_session = lambda: 1
+    _stub.stop_tts_playback = lambda _tok=None: None
+    _stub.stop_playing = lambda: None
+    _stub.start_recording = lambda: None
+    _stub.stop_recording = lambda: None
+    sys.modules["open_xiaoai_server"] = _stub
 
 
 @contextmanager

@@ -25,6 +25,22 @@ class WakeupSessionManager:
         self.config = ConfigManager.instance()
         self._ha_controller = None
         self._ha_task: asyncio.Task | None = None
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+        return task
 
     def is_ha_active(self) -> bool:
         """Return True while a custom-wakeword (HA / OCG) conversation is active."""
@@ -284,7 +300,7 @@ class WakeupSessionManager:
             speaker = get_speaker()
             if speaker:
                 try:
-                    asyncio.create_task(speaker.abort_xiaoai())
+                    self._spawn_bg(speaker.abort_xiaoai())
                 except Exception:
                     pass
 

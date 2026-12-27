@@ -20,27 +20,34 @@ class ConfigManager:
     """配置管理器（单例模式）"""
 
     _instance = None
-    _lock = threading.Lock()
+    _lock = threading.RLock()
 
     def __new__(cls):
-        """确保单例模式"""
+        """确保线程安全的单例模式"""
         if cls._instance is None:
-            cls._instance = super().__new__(cls)
+            with cls._lock:
+                if cls._instance is None:
+                    cls._instance = super().__new__(cls)
         return cls._instance
 
     def __init__(self):
-        """初始化配置管理器"""
-        if hasattr(self, "_initialized"):
+        """初始化配置管理器（原子设置 _initialized，避免加载失败留下半初始化单例）"""
+        if getattr(self, "_initialized", False):
             return
-        self._initialized = True
-        self._state_lock = threading.RLock()
-        self._reload_listeners: list[
-            Callable[[dict[str, Any], dict[str, Any]], None]
-        ] = []
-        self._config_path = get_config_path()
-
-        ensure_config_module_loaded()
-        self._app_config = self._load_app_config()
+        with self._lock:
+            if getattr(self, "_initialized", False):
+                return
+            state_lock = threading.RLock()
+            config_path = get_config_path()
+            ensure_config_module_loaded()
+            app_config = self._load_app_config()
+            self._state_lock = state_lock
+            self._reload_listeners: list[
+                Callable[[dict[str, Any], dict[str, Any]], None]
+            ] = []
+            self._config_path = config_path
+            self._app_config = app_config
+            self._initialized = True
 
     def _load_app_config(self) -> dict[str, Any]:
         """加载 config.py 中的 APP_CONFIG。"""

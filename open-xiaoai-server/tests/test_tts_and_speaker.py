@@ -151,9 +151,12 @@ class TTSAndSpeakerTest(unittest.TestCase):
         ok = asyncio.run(_run())
         self.assertTrue(ok)
         self.assertEqual(first_audio_called[0], 1)
-        # Cached filler PCM pushed first, followed by 1150ms (55,200B) acoustic breathing silence,
+        # Cached filler PCM pushed first, followed by 1550ms (74,400B) acoustic breathing silence,
         # then live WS PCM — and ReplyProgress accounts for both filler + breathing gap bytes!
-        expected_gap = 55200
+        from core.services.tts.doubao_bidi import filler_breathing_gap_bytes
+
+        expected_gap = filler_breathing_gap_bytes(24000)
+        self.assertEqual(expected_gap, 74400)
         self.assertEqual(pushed[0], b"\x11\x22" * 100)
         gap_pcm = b"".join(pushed[1:-1])
         self.assertEqual(len(gap_pcm), expected_gap)
@@ -247,8 +250,9 @@ class TTSAndSpeakerTest(unittest.TestCase):
         self.assertAlmostEqual(captured_bridge_kwargs[0]["volume"], 0.88, places=2)
         self.assertAlmostEqual(captured_bridge_kwargs[0]["speed"], 0.95, places=2)
         self.assertEqual(captured_bridge_kwargs[0]["instructions"], ["[soft]", "[gentle]"])
-        # 2) Bridge PCM + 1150ms (55,200B) silence gap pushed BEFORE Layer-2 formal WS audio
-        expected_gap = 55200
+        # 2) Bridge PCM + 1550ms (74,400B) silence gap pushed BEFORE Layer-2 formal WS audio
+        expected_gap = db.filler_breathing_gap_bytes(24000)
+        self.assertEqual(expected_gap, 74400)
         self.assertEqual(pushed[0], b"\x22\x33" * 80)
         self.assertEqual(pushed[1], b"\x44\x55" * 80)
         gap_pcm = b"".join(pushed[2:-1])

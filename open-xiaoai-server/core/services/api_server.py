@@ -50,10 +50,26 @@ class APIServer:
         self.port = port
         self.config = ConfigManager.instance()
         self._announce_lock = asyncio.Lock()
+        self._bg_tasks: set[asyncio.Task] = set()
         self.app = web.Application(middlewares=[self._auth_middleware])
         self.runner = None
         self.site = None
         self._setup_routes()
+
+    def _spawn_bg(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+        return task
 
     @staticmethod
     def _expected_token() -> str:
@@ -162,7 +178,7 @@ class APIServer:
                 result = await speaker.play(text=text, blocking=True, timeout=timeout)
                 return web.json_response({"success": result})
             else:
-                asyncio.create_task(speaker.play(text=text, blocking=False, timeout=timeout))
+                self._spawn_bg(speaker.play(text=text, blocking=False, timeout=timeout))
                 return web.json_response({"success": True, "message": "Playing text in background"})
 
         except json.JSONDecodeError:
@@ -213,7 +229,7 @@ class APIServer:
                 result = await speaker.play(url=url, blocking=True, timeout=timeout)
                 return web.json_response({"success": result})
             else:
-                asyncio.create_task(speaker.play(url=url, blocking=False, timeout=timeout))
+                self._spawn_bg(speaker.play(url=url, blocking=False, timeout=timeout))
                 return web.json_response({"success": True, "message": "Playing URL in background"})
 
         except json.JSONDecodeError:
@@ -318,7 +334,7 @@ class APIServer:
                 })
             else:
                 # Run in background
-                asyncio.create_task(play_audio())
+                self._spawn_bg(play_audio())
                 return web.json_response({
                     "success": True,
                     "message": f"Playing file: {filename}",

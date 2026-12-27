@@ -58,7 +58,8 @@ def normalize_pcm_chunk(pcm: bytes) -> bytes:
     without amplifying silence (< 180 RMS) or clipping peaks (<= -1 dBFS)."""
     if not pcm or len(pcm) < 64:
         return pcm
-    arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32)
+    even = len(pcm) - (len(pcm) % 2)
+    arr = np.frombuffer(pcm[:even], dtype=np.int16).astype(np.float32)
     rms = float(np.sqrt(np.mean(arr * arr)))
     # Target ~1360 RMS (-27.6 dBFS for int16 full-scale 32768).
     if rms < 180.0 or rms >= 1200.0:
@@ -121,7 +122,10 @@ def parse_sauc_response(data: bytes) -> dict[str, Any]:
         offset += 4
         payload = data[offset : offset + payload_size]
         if compress == 0x01 and payload:
-            payload = gzip.decompress(payload)
+            try:
+                payload = gzip.decompress(payload)
+            except Exception:
+                return {"type": "invalid", "is_last": True}
         obj: Any = {}
         if serial == 0x01 and payload:
             try:
@@ -289,7 +293,8 @@ class DoubaoASRSession:
             except Exception:
                 pass
         self._ws = None
-        if self._task is not None and not self._task.done():
+        cur_task = asyncio.current_task()
+        if self._task is not None and not self._task.done() and self._task is not cur_task:
             self._task.cancel()
             try:
                 await self._task
@@ -316,6 +321,9 @@ class DoubaoASRSession:
                 timeout=6.0,
                 heartbeat=20.0,
             )
+            if self._aborted:
+                await ws.close()
+                return None
             self._ws = ws
             await ws.send_bytes(_pack_full_client_request(payload))
 
@@ -363,7 +371,27 @@ class DoubaoASRSession:
 
             sender_task = asyncio.create_task(_sender())
             receiver_task = asyncio.create_task(_receiver())
-            await asyncio.gather(sender_task, receiver_task)
+            try:
+                done, pending = await asyncio.wait(
+                    {sender_task, receiver_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if receiver_task in done:
+                    # Server closed, errored, or already returned final result: stop sender immediately
+                    for p in pending:
+                        p.cancel()
+                    if pending:
+                        await asyncio.gather(*pending, return_exceptions=True)
+                    receiver_task.result()
+                else:
+                    # Sender finished (flushed final audio chunk); raise if sender failed, else await receiver
+                    sender_task.result()
+                    await receiver_task
+            finally:
+                for t in (sender_task, receiver_task):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(sender_task, receiver_task, return_exceptions=True)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

@@ -230,12 +230,13 @@ class ExternalHubClient:
             return
         try:
             http = await cls._get_session()
-            await http.post(
+            async with http.post(
                 f"{url}/v1/voice/interrupted",
                 json={"session_key": session_key or "default", "user_text": user_text, "spoken_reply": spoken_reply},
                 headers=cls._headers(),
                 timeout=aiohttp.ClientTimeout(total=2.0),
-            )
+            ) as resp:
+                await resp.read()
         except Exception:
             pass
 
@@ -246,11 +247,12 @@ class ExternalHubClient:
             return
         try:
             http = await cls._get_session()
-            await http.post(
+            async with http.post(
                 f"{url}/v1/voice/session_end",
                 json={"session_key": session_key or "default"},
                 headers=cls._headers(),
                 timeout=aiohttp.ClientTimeout(total=5.0),
-            )
+            ) as resp:
+                await resp.read()
         except Exception:
             pass

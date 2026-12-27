@@ -412,6 +412,23 @@ class HAAssistConversationController:
         self._prosody_tracker = SessionProsodyTracker()
         # Median AEC AGC gain samples captured during voiced frames of the current turn
         self._turn_aec_gains: list[float] = []
+        # Strong-reference registry for fire-and-forget async tasks (prevents Python 3.12 GC drop)
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def _spawn_bg(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self._bg_tasks.add(task)
+
+        def _done(t: asyncio.Task) -> None:
+            self._bg_tasks.discard(t)
+            if not t.cancelled():
+                try:
+                    t.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+        return task
 
     def enqueue_initial_text(self, text: str) -> None:
         """Queue a one-shot utterance captured immediately after KWS barge-in."""
@@ -653,11 +670,11 @@ class HAAssistConversationController:
                     if getattr(self.backend, "_l2_mode", "") == "external_hub":
                         from core.services.external_hub import ExternalHubClient
 
-                        asyncio.create_task(ExternalHubClient.notify_session_end(sess_key))
+                        self._spawn_bg(ExternalHubClient.notify_session_end(sess_key))
                     else:
                         from core.services.llm.ocg import OCGClient
 
-                        asyncio.create_task(OCGClient.distill_session(sess_key))
+                        self._spawn_bg(OCGClient.distill_session(sess_key))
                 except Exception:
                     pass
                 break
@@ -926,7 +943,7 @@ class HAAssistConversationController:
                     if getattr(self.backend, "_l2_mode", "") == "external_hub":
                         from core.services.external_hub import ExternalHubClient
 
-                        asyncio.create_task(
+                        self._spawn_bg(
                             ExternalHubClient.record_interrupted_turn(
                                 sess_key, text, heard_text
                             )
@@ -1702,7 +1719,7 @@ class HAAssistConversationController:
                     state_box["bidi_session"] = new_bs
                     if old_bs is not None:
                         try:
-                            asyncio.create_task(old_bs.abort())
+                            self._spawn_bg(old_bs.abort())
                         except Exception:
                             pass
         return _on_mood
